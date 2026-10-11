@@ -6,7 +6,7 @@ SmarTubig is a responsive water-tank monitoring and assisted distribution-contro
 
 - Real-time tank level and water-quality dashboard
 - pH, TDS, and turbidity indicators
-- Schedule-aware assisted valve controls with confirmation
+- Three independent valve switches with confirmation and browser-local demo state
 - Distribution schedules for barangay puroks
 - Alerts, monitoring history, and CSV export interaction
 - Responsive glass-style interface for desktop and mobile
@@ -47,7 +47,7 @@ NEXT_PUBLIC_SUPABASE_URL=https://your-project.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-key
 ```
 
-The application intentionally falls back to demo data when these variables are absent. Environment files and secrets are excluded from Git.
+The application intentionally falls back to demo data when these variables are absent. Valve choices in demo mode are saved in the current browser. With Supabase configured, each switch submits a command record for its own distribution line. The displayed valve position is the requested state; no ESP32 command delivery or physical position feedback is implemented yet. Environment files and secrets are excluded from Git.
 
 ## Main source files
 

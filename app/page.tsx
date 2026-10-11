@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, Bell, CalendarDays, Check, ChevronDown,
   Clock3, Database, Droplets, FlaskConical, Gauge, History,
@@ -14,13 +14,37 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader,
-  AlertDialogTitle, AlertDialogTrigger,
+  AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { sendValveCommand } from "@/lib/supabase";
 
 type ValveState = "open" | "closed";
+type ValveSlug = "distribution-line-a" | "distribution-line-b" | "distribution-line-c";
+type ValveStates = Record<ValveSlug, ValveState>;
 type NavKey = "overview" | "control" | "schedule" | "records";
+
+const valveLines: { slug: ValveSlug; name: string; area: string }[] = [
+  { slug: "distribution-line-a", name: "Distribution Line A", area: "Purok 3" },
+  { slug: "distribution-line-b", name: "Distribution Line B", area: "Purok 1 & 2" },
+  { slug: "distribution-line-c", name: "Distribution Line C", area: "Purok 4–6" },
+];
+const initialValveStates: ValveStates = {
+  "distribution-line-a": "open",
+  "distribution-line-b": "closed",
+  "distribution-line-c": "closed",
+};
+const valveStorageKey = "smartubig-valve-states-v1";
+
+function readSavedValveStates(): ValveStates {
+  try {
+    const saved = JSON.parse(localStorage.getItem(valveStorageKey) ?? "null") as Partial<ValveStates> | null;
+    if (!saved) return initialValveStates;
+    return Object.fromEntries(valveLines.map(({ slug }) => [slug, saved[slug] === "open" || saved[slug] === "closed" ? saved[slug] : initialValveStates[slug]])) as ValveStates;
+  } catch {
+    return initialValveStates;
+  }
+}
 
 const trendData = [
   { time: "06:00", level: 78 }, { time: "08:00", level: 74 },
@@ -68,13 +92,17 @@ function MetricCard({ icon: Icon, label, value, note, tone }: {
   return <article className="glass metric-card"><div className={`metric-icon ${tone}`}><Icon size={20} /></div><div><p className="eyebrow">{label}</p><div className="metric-value">{value}</div><div className="metric-note"><span className="status-dot" />{note}</div></div></article>;
 }
 
-function Overview({ valve, onValve }: { valve: ValveState; onValve: (next: ValveState) => void }) {
+function ValveSwitch({ line, state, disabled, onToggle }: { line: (typeof valveLines)[number]; state: ValveState; disabled: boolean; onToggle: (slug: ValveSlug) => void }) {
+  return <button type="button" role="switch" aria-checked={state === "open"} aria-label={`${line.name} for ${line.area}`} disabled={disabled} className={`valve-switch ${state}`} onClick={() => onToggle(line.slug)}><span /></button>;
+}
+
+function Overview({ valves, commanding, onToggle }: { valves: ValveStates; commanding: ValveSlug | null; onToggle: (slug: ValveSlug) => void }) {
   const [alertVisible, setAlertVisible] = useState(true);
   return (
     <div className="view-stack">
       <section className="hero-grid">
         <article className="glass tank-card">
-          <div className="card-heading"><div><p className="eyebrow">Main reservoir</p><h2>Tank level</h2></div><span className="live-pill"><Radio size={13} /> Live</span></div>
+          <div className="card-heading"><div><p className="eyebrow">Main reservoir</p><h2>Tank level</h2></div><span className="live-pill"><Radio size={13} /> Demo reading</span></div>
           <div className="tank-content">
             <TankGauge level={62} />
             <div className="tank-details">
@@ -84,14 +112,10 @@ function Overview({ valve, onValve }: { valve: ValveState; onValve: (next: Valve
           </div>
         </article>
         <aside className="glass valve-card">
-          <div className="card-heading"><div><p className="eyebrow">Distribution line A</p><h2>Assisted control</h2></div><ShieldCheck size={20} className="aqua" /></div>
-          <div className={`valve-visual ${valve}`}><div className="pipe pipe-left" /><div className="valve-wheel"><Settings2 size={34} /></div><div className="pipe pipe-right" /></div>
-          <div className="valve-status-row"><div><span className={`status-dot ${valve}`} /><strong>Valve {valve}</strong></div><span>Purok 3 · On schedule</span></div>
-          <AlertDialog>
-            <AlertDialogTrigger asChild><Button className="control-button" variant={valve === "open" ? "outline" : "default"}><LockKeyhole size={16} /> {valve === "open" ? "Close valve" : "Open valve"}</Button></AlertDialogTrigger>
-            <AlertDialogContent className="glass dialog-panel"><AlertDialogHeader><AlertDialogTitle>{valve === "open" ? "Close" : "Open"} Distribution Line A?</AlertDialogTitle><AlertDialogDescription>This assisted command will be recorded with your account and sent to the ESP32 controller. Purok 3 is within its assigned time.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={() => onValve(valve === "open" ? "closed" : "open")}>Confirm command</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
-          </AlertDialog>
-          <p className="safety-note"><LockKeyhole size={13} /> Authorized control only</p>
+          <div className="card-heading"><div><p className="eyebrow">Distribution network</p><h2>Three valve switches</h2></div><ShieldCheck size={20} className="aqua" /></div>
+          <p className="valve-intro">Select a line to open or close it. Every change asks for confirmation.</p>
+          <div className="overview-valves">{valveLines.map((line) => <div className="overview-valve-row" key={line.slug}><div className={`line-icon ${valves[line.slug]}`}><Settings2 size={20} /></div><div className="grow"><strong>{line.name}</strong><span>{line.area} · {commanding === line.slug ? "Sending…" : valves[line.slug] === "open" ? "Open" : "Closed"}</span></div><ValveSwitch line={line} state={valves[line.slug]} disabled={commanding !== null} onToggle={onToggle} /></div>)}</div>
+          <p className="safety-note"><LockKeyhole size={13} /> Changes shown here are requested states, not device feedback.</p>
         </aside>
       </section>
 
@@ -116,13 +140,8 @@ function Overview({ valve, onValve }: { valve: ValveState; onValve: (next: Valve
   );
 }
 
-function ControlView({ valve, onValve }: { valve: ValveState; onValve: (next: ValveState) => void }) {
-  const lines = [
-    { name: "Distribution Line A", area: "Purok 3", state: valve, active: true },
-    { name: "Distribution Line B", area: "Purok 1 & 2", state: "closed" as ValveState, active: false },
-    { name: "Distribution Line C", area: "Purok 4–6", state: "closed" as ValveState, active: false },
-  ];
-  return <div className="section-grid"><article className="glass detail-card wide-card"><p className="eyebrow">Assisted distribution control</p><h2>Valve lines</h2><p className="section-intro">Commands require confirmation and are permanently recorded for accountability.</p><div className="control-list">{lines.map((item) => <div className="control-row" key={item.name}><div className={`line-icon ${item.state}`}><Settings2 size={22} /></div><div className="grow"><strong>{item.name}</strong><span>{item.area}</span></div><span className={`state-chip ${item.state}`}>{item.state}</span>{item.active ? <Button size="sm" variant="outline" onClick={() => onValve(valve === "open" ? "closed" : "open")}>Set {valve === "open" ? "closed" : "open"}</Button> : <Button size="sm" variant="outline" disabled>Off schedule</Button>}</div>)}</div></article><aside className="glass detail-card"><p className="eyebrow">Command safeguards</p><h2>Operator checklist</h2><div className="check-list"><div><Check size={16} /><span>Verify assigned purok and time</span></div><div><Check size={16} /><span>Check tank level before opening</span></div><div><Check size={16} /><span>Observe valve response status</span></div><div><Check size={16} /><span>Report abnormal pressure or flow</span></div></div></aside></div>;
+function ControlView({ valves, commanding, onToggle }: { valves: ValveStates; commanding: ValveSlug | null; onToggle: (slug: ValveSlug) => void }) {
+  return <div className="section-grid"><article className="glass detail-card wide-card"><p className="eyebrow">Assisted distribution control</p><h2>Valve lines</h2><p className="section-intro">Confirm each command before it is sent. The displayed positions are requested states; physical valve feedback is not connected.</p><div className="control-list">{valveLines.map((line) => <div className="control-row" key={line.slug}><div className={`line-icon ${valves[line.slug]}`}><Settings2 size={22} /></div><div className="grow"><strong>{line.name}</strong><span>{line.area}</span></div><span className={`state-chip ${valves[line.slug]}`}>{commanding === line.slug ? "Sending…" : valves[line.slug]}</span><ValveSwitch line={line} state={valves[line.slug]} disabled={commanding !== null} onToggle={onToggle} /></div>)}</div></article><aside className="glass detail-card"><p className="eyebrow">Command safeguards</p><h2>Operator checklist</h2><div className="check-list"><div><Check size={16} /><span>Verify assigned purok and time</span></div><div><Check size={16} /><span>Check tank level before opening</span></div><div><Check size={16} /><span>Observe valve response status</span></div><div><Check size={16} /><span>Report abnormal pressure or flow</span></div></div></aside></div>;
 }
 
 function ScheduleView() {
@@ -135,27 +154,52 @@ function RecordsView() {
 
 export default function Home() {
   const [active, setActive] = useState<NavKey>("overview");
-  const [valve, setValve] = useState<ValveState>("open");
+  const [valves, setValves] = useState<ValveStates>(initialValveStates);
+  const [pendingValve, setPendingValve] = useState<{ slug: ValveSlug; next: ValveState } | null>(null);
+  const [commanding, setCommanding] = useState<ValveSlug | null>(null);
+  const commandLock = useRef(false);
   const [mobileMenu, setMobileMenu] = useState(false);
-  const updateValve = useCallback(async (next: ValveState) => {
-    const previous = valve; setValve(next);
-    try { const mode = await sendValveCommand("distribution-line-a", next); toast.success("Valve command confirmed", { description: mode === "demo" ? "Saved in prototype mode" : "Synced to Supabase" }); }
-    catch { setValve(previous); toast.error("Command could not be saved. Please try again."); }
-  }, [valve]);
+  useEffect(() => { setValves(readSavedValveStates()); }, []);
+
+  const updateValve = useCallback(async (slug: ValveSlug, next: ValveState) => {
+    if (commandLock.current) throw new Error("Another valve command is in progress");
+    commandLock.current = true;
+    setCommanding(slug);
+    try {
+      const mode = await sendValveCommand(slug, next);
+      setValves((current) => {
+        const updated = { ...current, [slug]: next };
+        try { localStorage.setItem(valveStorageKey, JSON.stringify(updated)); } catch { /* Storage may be unavailable. */ }
+        return updated;
+      });
+      toast.success(`${valveLines.find((line) => line.slug === slug)?.name} ${next} requested`, { description: mode === "demo" ? "Saved in this browser (demo mode)" : "Command recorded in Supabase; device response is not verified" });
+    } catch (error) {
+      toast.error("Valve command failed. The switch was not changed.");
+      throw error;
+    } finally {
+      commandLock.current = false;
+      setCommanding(null);
+    }
+  }, []);
+
+  const requestValveChange = useCallback((slug: ValveSlug) => {
+    setPendingValve({ slug, next: valves[slug] === "open" ? "closed" : "open" });
+  }, [valves]);
 
   useEffect(() => {
     const context = (document as Document & { modelContext?: { registerTool: (tool: object, options?: object) => void | Promise<void> } }).modelContext;
     if (!context?.registerTool) return;
     const lifecycle = new AbortController();
-    try { void Promise.resolve(context.registerTool({ name: "set_distribution_valve", title: "Set distribution valve", description: "Open or close Distribution Line A using the dashboard's audited valve command.", inputSchema: { type: "object", properties: { state: { type: "string", enum: ["open", "closed"] } }, required: ["state"], additionalProperties: false }, annotations: { readOnlyHint: false, untrustedContentHint: false }, execute: async (input: unknown) => { const state = (input as { state?: string })?.state; if (state !== "open" && state !== "closed") throw new Error("State must be open or closed"); await updateValve(state); return { valve: "distribution-line-a", state }; } }, { signal: lifecycle.signal })).catch(() => undefined); } catch { /* Unsupported browser. */ }
+    try { void Promise.resolve(context.registerTool({ name: "set_distribution_valve", title: "Set distribution valve", description: "Request an open or closed state for one of the three distribution lines.", inputSchema: { type: "object", properties: { valve: { type: "string", enum: valveLines.map((line) => line.slug) }, state: { type: "string", enum: ["open", "closed"] } }, required: ["valve", "state"], additionalProperties: false }, annotations: { readOnlyHint: false, untrustedContentHint: false }, execute: async (input: unknown) => { const { valve, state } = input as { valve?: string; state?: string }; if (!valveLines.some((line) => line.slug === valve) || (state !== "open" && state !== "closed")) throw new Error("Choose a valid valve and state"); await updateValve(valve as ValveSlug, state); return { valve, requested_state: state }; } }, { signal: lifecycle.signal })).catch(() => undefined); } catch { /* Unsupported browser. */ }
     return () => lifecycle.abort();
   }, [updateValve]);
 
   const title = useMemo(() => navItems.find((item) => item.id === active)?.label ?? "Overview", [active]);
   return (
     <main className="app-shell"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><div className="grid-texture" />
-      <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}><div className="brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><button className="close-menu" aria-label="Close navigation" onClick={() => setMobileMenu(false)}><X size={20} /></button><nav aria-label="Primary navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={active === id ? "active" : ""} onClick={() => { setActive(id); setMobileMenu(false); }}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="system-card"><div className="system-line"><span className="pulse-dot" /><strong>System online</strong></div><p>ESP32 gateway connected</p><div className="system-meta"><span><Database size={13} /> Demo data</span><span>99.8%</span></div></div><div className="profile"><div className="avatar">LM</div><div><strong>Laurence Medenilla</strong><span>Administrator</span></div><ChevronDown size={16} /></div></aside>
-      <section className="main-panel"><header className="topbar"><div className="heading-group"><button className="menu-button" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={22} /></button><div><p>Saturday, October 3</p><h1>{title}</h1></div></div><div className="top-actions"><div className="connection"><span className="pulse-dot" /> Live · updated 8 sec ago</div><button className="icon-button notification-button" aria-label="Notifications"><Bell size={19} /><span /></button></div></header><div className="content-area"><Tabs value={active} onValueChange={(value) => setActive(value as NavKey)}><TabsList className="mobile-tabs glass" variant="line">{navItems.map(({ id, label }) => <TabsTrigger value={id} key={id}>{label}</TabsTrigger>)}</TabsList><TabsContent value="overview"><Overview valve={valve} onValve={updateValve} /></TabsContent><TabsContent value="control"><ControlView valve={valve} onValve={updateValve} /></TabsContent><TabsContent value="schedule"><ScheduleView /></TabsContent><TabsContent value="records"><RecordsView /></TabsContent></Tabs></div></section>
+      <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}><div className="brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><button className="close-menu" aria-label="Close navigation" onClick={() => setMobileMenu(false)}><X size={20} /></button><nav aria-label="Primary navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={active === id ? "active" : ""} onClick={() => { setActive(id); setMobileMenu(false); }}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="system-card"><div className="system-line"><span className="pulse-dot" /><strong>Dashboard ready</strong></div><p>Physical valve feedback is not connected</p><div className="system-meta"><span><Database size={13} /> Demo readings</span></div></div><div className="profile"><div className="avatar">LM</div><div><strong>Laurence Medenilla</strong><span>Administrator</span></div><ChevronDown size={16} /></div></aside>
+      <section className="main-panel"><header className="topbar"><div className="heading-group"><button className="menu-button" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={22} /></button><div><p>{new Intl.DateTimeFormat("en-PH", { dateStyle: "full", timeZone: "Asia/Manila" }).format(new Date())}</p><h1>{title}</h1></div></div><div className="top-actions"><div className="connection">Demo readings</div><button className="icon-button notification-button" aria-label="Notifications"><Bell size={19} /><span /></button></div></header><div className="content-area"><Tabs value={active} onValueChange={(value) => setActive(value as NavKey)}><TabsList className="mobile-tabs glass" variant="line">{navItems.map(({ id, label }) => <TabsTrigger value={id} key={id}>{label}</TabsTrigger>)}</TabsList><TabsContent value="overview"><Overview valves={valves} commanding={commanding} onToggle={requestValveChange} /></TabsContent><TabsContent value="control"><ControlView valves={valves} commanding={commanding} onToggle={requestValveChange} /></TabsContent><TabsContent value="schedule"><ScheduleView /></TabsContent><TabsContent value="records"><RecordsView /></TabsContent></Tabs></div></section>
+      <AlertDialog open={pendingValve !== null} onOpenChange={(open) => { if (!open) setPendingValve(null); }}><AlertDialogContent className="glass dialog-panel"><AlertDialogHeader><AlertDialogTitle>{pendingValve?.next === "open" ? "Open" : "Close"} {valveLines.find((line) => line.slug === pendingValve?.slug)?.name}?</AlertDialogTitle><AlertDialogDescription>Request {pendingValve?.next} for {valveLines.find((line) => line.slug === pendingValve?.slug)?.area}. Check the assigned schedule and tank level first. This dashboard cannot verify physical valve movement.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={() => { if (pendingValve) void updateValve(pendingValve.slug, pendingValve.next).catch(() => undefined); }}>Confirm command</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
       {mobileMenu && <button className="menu-backdrop" aria-label="Close navigation" onClick={() => setMobileMenu(false)} />}<Toaster theme="dark" position="top-right" richColors />
     </main>
   );
