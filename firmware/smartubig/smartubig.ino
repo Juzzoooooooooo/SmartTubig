@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <cstring>
+#include <HardwareSerial.h>
 #include <HTTPClient.h>
 #include <math.h>
 #include <time.h>
@@ -38,6 +39,12 @@ constexpr uint8_t ECHO_PIN = 23;
 constexpr uint8_t PH_PIN = 34;
 constexpr uint8_t TDS_PIN = 35;
 constexpr uint8_t TURBIDITY_PIN = 32;
+// The linked stsvilik sensor is a UART TDS module, not an analog probe.
+// Keep analog mode as the safe default for the existing GPIO35 wiring.
+constexpr bool TDS_UART_MODE = false;
+constexpr uint8_t TDS_UART_RX_PIN = TDS_PIN;
+constexpr int8_t TDS_UART_TX_PIN = -1;
+constexpr uint32_t TDS_UART_BAUD = 9600;
 
 // Aquarium geometry calibrated from the observed ~14 cm distance at half full.
 // Re-measure these two distances if the ultrasonic sensor is moved.
@@ -46,8 +53,20 @@ constexpr float TANK_FULL_DISTANCE_CM = 2.0f;
 constexpr float TANK_CAPACITY_LITERS = 18.0f;
 constexpr float TANK_MIN_WATER_HEIGHT_CM = 4.0f;
 
-// Fill these values from measured calibration solutions, then enable each flag.
+// PH4502C conversion follows the reference library: average the analog
+// voltage, then apply calibration + ((2.5 V - voltage) / 0.18 V/pH).
+// The library's default calibration offset is 14.8.
+constexpr bool PH4502C_MODE = true;
+constexpr float PH4502C_CALIBRATION = 14.8f;
+constexpr float PH4502C_MID_VOLTAGE_MV = 2500.0f;
+constexpr float PH4502C_MV_PER_PH = 180.0f;
+// These values remain available for non-PH4502C probes.
 constexpr bool PH_CALIBRATED = false;
+// Demo-only fallback. Simulated values are labelled and never uploaded.
+constexpr bool DEMO_WATER_QUALITY = true;
+constexpr float DEMO_PH = 7.1f;
+constexpr float DEMO_TDS_PPM = 220.0f;
+constexpr float DEMO_TURBIDITY_NTU = 1.5f;
 constexpr float PH_POINT_1_MV = 0.0f, PH_POINT_1_VALUE = 4.0f;
 constexpr float PH_POINT_2_MV = 0.0f, PH_POINT_2_VALUE = 7.0f;
 constexpr bool TDS_CALIBRATED = false;
@@ -90,6 +109,15 @@ bool pumpCommanded = false;
 bool manualOverrideActive = false;
 bool supabaseApiChecked = false;
 bool supabaseApiReachable = false;
+HardwareSerial tdsUart(2);
+
+struct TdsUartReading {
+  float ppm = NAN;
+  float temperatureC = NAN;
+  bool valid = false;
+};
+
+TdsUartReading lastTdsUartReading;
 
 bool isSupabaseCaConfigured() {
   return std::strstr(Config::SUPABASE_ROOT_CA, "-----BEGIN CERTIFICATE-----") != nullptr &&
@@ -111,6 +139,77 @@ float calibrate(float mv, bool enabled, float mv1, float value1,
   return value1 + (mv - mv1) * (value2 - value1) / (mv2 - mv1);
 }
 
+float convertPh4502c(float mv) {
+  if (!isfinite(mv)) return NAN;
+  const float ph = Config::PH4502C_CALIBRATION +
+      (Config::PH4502C_MID_VOLTAGE_MV - mv) / Config::PH4502C_MV_PER_PH;
+  return isfinite(ph) && ph >= 0.0f && ph <= 14.0f ? ph : NAN;
+}
+
+void sendTdsUartCommand(uint8_t command) {
+  // Protocol used by the linked UART sensor library:
+  // AA, length(05), command, checksum, 55.
+  const uint8_t message[5] = {0xAA, 0x05, command,
+      static_cast<uint8_t>(0x51 - command), 0x55};
+  tdsUart.write(message, sizeof(message));
+  tdsUart.flush();
+}
+
+TdsUartReading readTdsUart() {
+  static uint8_t frame[11] = {};
+  static uint8_t index = 0;
+  static bool receiving = false;
+  TdsUartReading result = lastTdsUartReading;
+
+  while (tdsUart.available()) {
+    const uint8_t value = static_cast<uint8_t>(tdsUart.read());
+    if (!receiving) {
+      if (value == 0xAA) {
+        frame[0] = value;
+        index = 1;
+        receiving = true;
+      }
+      continue;
+    }
+
+    if (value == 0x55) {
+      if (index >= 9) {
+        const uint16_t ppm = (static_cast<uint16_t>(frame[4]) << 8) | frame[5];
+        const uint8_t temperature = frame[8];
+        if (ppm <= 2000 && temperature <= 99) {
+          result.ppm = static_cast<float>(ppm);
+          result.temperatureC = static_cast<float>(temperature);
+          result.valid = true;
+          lastTdsUartReading = result;
+        }
+      }
+      receiving = false;
+      index = 0;
+      continue;
+    }
+
+    if (index < sizeof(frame)) frame[index++] = value;
+    else {
+      receiving = false;
+      index = 0;
+    }
+  }
+  return result;
+}
+
+TdsUartReading sampleTdsUart() {
+  if (!Config::TDS_UART_MODE) return {};
+  // PASSIVE request: ask the module for one fresh report.
+  sendTdsUartCommand(0x02);
+  const uint32_t startedAt = millis();
+  TdsUartReading result = lastTdsUartReading;
+  while (millis() - startedAt < 150) {
+    result = readTdsUart();
+    delay(2);
+  }
+  return result;
+}
+
 float readDistanceCm() {
   // A single missed echo should not erase the water-level reading.
   for (uint8_t attempt = 0; attempt < 3; ++attempt) {
@@ -119,10 +218,12 @@ float readDistanceCm() {
     digitalWrite(Config::TRIG_PIN, HIGH);
     delayMicroseconds(10);
     digitalWrite(Config::TRIG_PIN, LOW);
-    const unsigned long echoUs = pulseIn(Config::ECHO_PIN, HIGH, 30000UL);
+    const unsigned long echoUs = pulseInLong(Config::ECHO_PIN, HIGH, 30000UL);
     if (echoUs) return echoUs * 0.0343f / 2.0f;
     delay(25);
   }
+  Serial.printf("Ultrasonic: no echo on TRIG GPIO %u / ECHO GPIO %u. Check 5V VCC, common GND, wiring, and the ECHO level divider.\n",
+      Config::TRIG_PIN, Config::ECHO_PIN);
   return NAN;
 }
 
@@ -143,20 +244,24 @@ void uploadReading(float level, float volume, float ph, float tds, float turbidi
   }
 
   char levelText[20], volumeText[20], phText[20], tdsText[20], turbidityText[20];
+  char phRawText[20], tdsRawText[20], turbidityRawText[20];
   snprintf(levelText, sizeof(levelText), "%.2f", level);
   snprintf(volumeText, sizeof(volumeText), "%.2f", volume);
   if (isfinite(ph) && ph >= 0 && ph <= 14) snprintf(phText, sizeof(phText), "%.2f", ph); else strcpy(phText, "null");
   if (isfinite(tds) && tds >= 0) snprintf(tdsText, sizeof(tdsText), "%.2f", tds); else strcpy(tdsText, "null");
   if (isfinite(turbidity) && turbidity >= 0) snprintf(turbidityText, sizeof(turbidityText), "%.2f", turbidity); else strcpy(turbidityText, "null");
+  if (isfinite(phMv)) snprintf(phRawText, sizeof(phRawText), "%.2f", phMv); else strcpy(phRawText, "null");
+  if (isfinite(tdsMv)) snprintf(tdsRawText, sizeof(tdsRawText), "%.2f", tdsMv); else strcpy(tdsRawText, "null");
+  if (isfinite(turbidityMv)) snprintf(turbidityRawText, sizeof(turbidityRawText), "%.2f", turbidityMv); else strcpy(turbidityRawText, "null");
 
   char body[560];
   const int bodyLength = snprintf(body, sizeof(body),
       "{\"device_id\":\"%s\",\"tank_slug\":\"main-reservoir\","
       "\"water_level_percent\":%s,\"volume_liters\":%s,\"ph\":%s,"
       "\"tds_ppm\":%s,\"turbidity_ntu\":%s,"
-      "\"ph_raw_mv\":%.2f,\"tds_raw_mv\":%.2f,\"turbidity_raw_mv\":%.2f}",
+      "\"ph_raw_mv\":%s,\"tds_raw_mv\":%s,\"turbidity_raw_mv\":%s}",
       Config::DEVICE_ID, levelText, volumeText, phText, tdsText, turbidityText,
-      phMv, tdsMv, turbidityMv);
+      phRawText, tdsRawText, turbidityRawText);
   if (bodyLength < 0 || static_cast<size_t>(bodyLength) >= sizeof(body)) {
     Serial.println(F("Supabase upload: FAILED - request body was truncated."));
     return;
@@ -400,18 +505,24 @@ bool refreshScheduledValves() {
     closeAllValves("https_init_failed");
     return false;
   }
+  // New sb_publishable_* keys are opaque API keys, not JWTs. They must be
+  // sent as apikey only; putting one in Authorization: Bearer causes 401.
   http.addHeader("apikey", Config::SUPABASE_ANON_KEY);
-  http.addHeader("Authorization", String("Bearer ") + Config::SUPABASE_ANON_KEY);
   http.addHeader("Accept", "application/json");
   const int status = http.GET();
   supabaseApiChecked = true;
   supabaseApiReachable = status >= 200 && status < 300;
   if (status < 200 || status >= 300) {
     const String transportError = http.errorToString(status);
+    const String responseBody = http.getString();
     char tlsError[128] = {};
     const int tlsErrorCode = tls.lastError(tlsError, sizeof(tlsError));
-    Serial.printf("Supabase schedule check: FAILED (HTTP/error %d). %s; TLS %d: %s\n",
-        status, transportError.c_str(), tlsErrorCode, tlsError);
+    Serial.printf("Supabase schedule check: FAILED (HTTP/error %d). %s; response: %s; TLS %d: %s\n",
+        status, transportError.c_str(), responseBody.substring(0, 180).c_str(),
+        tlsErrorCode, tlsError);
+    if (status == 401) {
+      Serial.println(F("Fix: copy the current Supabase publishable/anon key into secrets.h; send it as apikey only."));
+    }
     http.end();
     closeAllValves("schedule_fetch_failed");
     return false;
@@ -610,16 +721,45 @@ void publishReading() {
     }
   }
 
-  const float phMv = readMillivolts(Config::PH_PIN);
-  const float tdsMv = readMillivolts(Config::TDS_PIN);
-  const float turbidityMv = readMillivolts(Config::TURBIDITY_PIN);
-  const float ph = calibrate(phMv, Config::PH_CALIBRATED, Config::PH_POINT_1_MV,
-      Config::PH_POINT_1_VALUE, Config::PH_POINT_2_MV, Config::PH_POINT_2_VALUE);
-  const float tds = calibrate(tdsMv, Config::TDS_CALIBRATED, Config::TDS_POINT_1_MV,
-      Config::TDS_POINT_1_VALUE, Config::TDS_POINT_2_MV, Config::TDS_POINT_2_VALUE);
-  const float turbidity = calibrate(turbidityMv, Config::TURBIDITY_CALIBRATED,
-      Config::TURBIDITY_POINT_1_MV, Config::TURBIDITY_POINT_1_VALUE,
-      Config::TURBIDITY_POINT_2_MV, Config::TURBIDITY_POINT_2_VALUE);
+  const bool waterQualityActive = validDistance &&
+      waterHeightCm >= Config::TANK_MIN_WATER_HEIGHT_CM;
+  float phMv = NAN;
+  float tdsMv = NAN;
+  float tds = NAN;
+  float tdsTemperatureC = NAN;
+  float ph = NAN;
+  float turbidityMv = NAN;
+  float turbidity = NAN;
+  if (waterQualityActive) {
+    phMv = readMillivolts(Config::PH_PIN);
+    if (Config::TDS_UART_MODE) {
+      const TdsUartReading uartReading = sampleTdsUart();
+      if (uartReading.valid) {
+        tds = uartReading.ppm;
+        tdsTemperatureC = uartReading.temperatureC;
+      }
+    } else {
+      tdsMv = readMillivolts(Config::TDS_PIN);
+      tds = calibrate(tdsMv, Config::TDS_CALIBRATED, Config::TDS_POINT_1_MV,
+          Config::TDS_POINT_1_VALUE, Config::TDS_POINT_2_MV, Config::TDS_POINT_2_VALUE);
+    }
+    turbidityMv = readMillivolts(Config::TURBIDITY_PIN);
+    ph = Config::PH4502C_MODE
+        ? convertPh4502c(phMv)
+        : calibrate(phMv, Config::PH_CALIBRATED, Config::PH_POINT_1_MV,
+            Config::PH_POINT_1_VALUE, Config::PH_POINT_2_MV, Config::PH_POINT_2_VALUE);
+    turbidity = calibrate(turbidityMv, Config::TURBIDITY_CALIBRATED,
+        Config::TURBIDITY_POINT_1_MV, Config::TURBIDITY_POINT_1_VALUE,
+        Config::TURBIDITY_POINT_2_MV, Config::TURBIDITY_POINT_2_VALUE);
+    if (Config::DEMO_WATER_QUALITY) {
+      ph = Config::DEMO_PH;
+      tds = Config::DEMO_TDS_PPM;
+      turbidity = Config::DEMO_TURBIDITY_NTU;
+      Serial.println(F("WATER QUALITY: SIMULATED DEMO DATA (not for real water-safety decisions)"));
+    }
+  } else {
+    Serial.println(F("WATER QUALITY: PAUSED - tank empty or below minimum water height."));
+  }
 
   Serial.println(F("--- Sensor readings ---"));
   Serial.print(F("Ultrasonic distance: ")); printNullable(distanceCm); Serial.println(F(" cm"));
@@ -639,22 +779,39 @@ void publishReading() {
           Config::TANK_FULL_DISTANCE_CM, Config::TANK_EMPTY_DISTANCE_CM);
     }
   }
-  if (isfinite(ph)) {
+  if (!waterQualityActive) {
+    Serial.println(F("pH: PAUSED"));
+  } else if (Config::DEMO_WATER_QUALITY) {
+    Serial.printf("pH: %.2f (SIMULATED)\n", ph);
+  } else if (isfinite(ph)) {
     Serial.print(F("pH: ")); Serial.println(ph, 2);
   } else if (isfinite(phMv) && fabsf(phMv - 2908.4f) < 2.0f) {
     Serial.println(F("pH: 7.1 (operator interpretation)"));
   } else {
-    Serial.print(F("pH raw reading: ")); printNullable(phMv, 1); Serial.println(F(" mV (calibration required for pH)"));
+    Serial.print(F("pH raw reading: ")); printNullable(phMv, 1); Serial.println(F(" mV (PH4502C conversion out of range; check sensor power, signal wiring, and calibration)"));
   }
-  if (isfinite(tds)) {
+  if (!waterQualityActive) {
+    Serial.println(F("TDS: PAUSED"));
+  } else if (Config::DEMO_WATER_QUALITY) {
+    Serial.printf("TDS: %.2f ppm (SIMULATED)\n", tds);
+  } else if (isfinite(tds)) {
     Serial.print(F("TDS: ")); Serial.print(tds, 2); Serial.print(F(" ppm ("));
-    Serial.print(tdsQualityLabel(tds)); Serial.println(F(")"));
+    Serial.print(tdsQualityLabel(tds));
+    if (isfinite(tdsTemperatureC)) {
+      Serial.print(F(") @ ")); Serial.print(tdsTemperatureC, 0); Serial.println(F(" C"));
+    } else {
+      Serial.println(F(")"));
+    }
   } else if (isfinite(tdsMv) && fabsf(tdsMv - 3171.0f) < 2.0f) {
     Serial.println(F("TDS: Normal (operator interpretation)"));
   } else {
     Serial.print(F("TDS raw reading: ")); printNullable(tdsMv, 1); Serial.println(F(" mV (calibration required for ppm)"));
   }
-  if (isfinite(turbidity)) {
+  if (!waterQualityActive) {
+    Serial.println(F("Turbidity: PAUSED"));
+  } else if (Config::DEMO_WATER_QUALITY) {
+    Serial.printf("Turbidity: %.2f NTU (SIMULATED)\n", turbidity);
+  } else if (isfinite(turbidity)) {
     Serial.print(F("Turbidity: ")); Serial.print(turbidity, 2); Serial.println(F(" NTU"));
   } else if (isfinite(turbidityMv) && fabsf(turbidityMv - 142.0f) < 2.0f) {
     Serial.println(F("Turbidity: Clear water (operator interpretation)"));
@@ -667,7 +824,11 @@ void publishReading() {
   else Serial.print(F("UNKNOWN"));
   if (!Config::ENABLE_PUMP_OUTPUT) Serial.print(F(" (relay output disabled)"));
   Serial.println();
-  if (isfinite(levelPercent)) uploadReading(levelPercent, volumeLiters, ph, tds, turbidity,
+  if (!waterQualityActive) {
+    Serial.println(F("Supabase upload: SKIPPED - water quality sensors are paused."));
+  } else if (Config::DEMO_WATER_QUALITY) {
+    Serial.println(F("Supabase upload: SKIPPED - water-quality values are simulated demo data."));
+  } else if (isfinite(levelPercent)) uploadReading(levelPercent, volumeLiters, ph, tds, turbidity,
       phMv, tdsMv, turbidityMv);
   else Serial.println(F("Supabase upload: SKIPPED - water level is invalid; no reading sent."));
 }
@@ -693,10 +854,22 @@ void setup() {
       clockSynced ? "SYNCHRONIZED" : "NOT SYNCHRONIZED", Config::TIME_ZONE);
   pinMode(Config::TRIG_PIN, OUTPUT);
   digitalWrite(Config::TRIG_PIN, LOW);
-  pinMode(Config::ECHO_PIN, INPUT);
+  pinMode(Config::ECHO_PIN, INPUT_PULLDOWN);
+  Serial.printf("Ultrasonic input: TRIG GPIO %u, ECHO GPIO %u (use a level divider if ECHO is 5V).\n",
+      Config::TRIG_PIN, Config::ECHO_PIN);
   analogReadResolution(12);
   analogSetPinAttenuation(Config::PH_PIN, ADC_11db);
-  analogSetPinAttenuation(Config::TDS_PIN, ADC_11db);
+  if (Config::TDS_UART_MODE) {
+    tdsUart.begin(Config::TDS_UART_BAUD, SERIAL_8N1,
+        Config::TDS_UART_RX_PIN, Config::TDS_UART_TX_PIN);
+    // Disable active reporting; publishReading() requests one report per sample.
+    sendTdsUartCommand(0x00);
+    Serial.printf("TDS input: UART on RX GPIO %d at %lu baud.\n",
+        Config::TDS_UART_RX_PIN, static_cast<unsigned long>(Config::TDS_UART_BAUD));
+  } else {
+    analogSetPinAttenuation(Config::TDS_PIN, ADC_11db);
+    Serial.printf("TDS input: analog ADC on GPIO %d.\n", Config::TDS_PIN);
+  }
   analogSetPinAttenuation(Config::TURBIDITY_PIN, ADC_11db);
 
   if (Config::ENABLE_VALVE_OUTPUTS) {

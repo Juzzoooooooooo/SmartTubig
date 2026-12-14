@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  Activity, Bell, CalendarDays, Check,
+  Activity, AlertTriangle, Bell, CalendarDays, Check,
   Clock3, Database, Droplets, FlaskConical, Gauge, History,
   LayoutDashboard, LockKeyhole, Menu, Radio, RefreshCw, Settings2, WandSparkles,
   ShieldCheck, SlidersHorizontal, Waves, X, LogOut,
@@ -127,6 +127,34 @@ function operatorTurbidityValue(value: number | null | undefined, rawValue: numb
   // Operator interpretation for the current probe reading (142.0 mV).
   if (typeof rawValue === "number" && Math.abs(rawValue - 142.0) < 2) return "Clear water";
   return "No data";
+}
+
+type NotificationItem = {
+  id: string;
+  title: string;
+  detail: string;
+  tone: "warning" | "danger" | "info";
+};
+
+function buildNotifications(readings: SensorReading[], readingState: "loading" | "connected" | "empty" | "error", scheduleState: "loading" | "loaded" | "error", readingIsFresh: boolean) {
+  const latest = readings[0];
+  const notifications: NotificationItem[] = [];
+  if (readingState === "error") notifications.push({ id: "database", title: "Sensor database unavailable", detail: "Unable to refresh the latest ESP32 readings.", tone: "danger" });
+  else if (readingState === "empty") notifications.push({ id: "no-readings", title: "No sensor readings yet", detail: "The dashboard is waiting for the ESP32 to send its first valid reading.", tone: "info" });
+  if (latest && !readingIsFresh) notifications.push({ id: "stale-device", title: "Device data is stale", detail: `Last reading was ${ageOf(latest.recorded_at)}.`, tone: "warning" });
+  if (latest && Number.isFinite(Number(latest.water_level_percent)) && Number(latest.water_level_percent) < 20) notifications.push({ id: "low-water", title: "Low water level", detail: `Tank level is ${Number(latest.water_level_percent).toFixed(1)}%.`, tone: "warning" });
+  if (latest?.ph != null && (latest.ph < 6.5 || latest.ph > 8.5)) notifications.push({ id: "ph", title: "pH needs attention", detail: `Current reading is ${latest.ph.toFixed(1)}.`, tone: "danger" });
+  if (latest?.tds_ppm != null && latest.tds_ppm > 500) notifications.push({ id: "tds", title: "High TDS reading", detail: `Current reading is ${latest.tds_ppm.toFixed(0)} ppm.`, tone: "warning" });
+  if (latest?.turbidity_ntu != null && latest.turbidity_ntu > 5) notifications.push({ id: "turbidity", title: "Water clarity needs attention", detail: `Turbidity is ${latest.turbidity_ntu.toFixed(1)} NTU.`, tone: "warning" });
+  if (scheduleState === "error") notifications.push({ id: "schedule", title: "Schedule unavailable", detail: "Distribution schedules could not be refreshed.", tone: "warning" });
+  return notifications;
+}
+
+function NotificationsPanel({ items, onClose }: { items: NotificationItem[]; onClose: () => void }) {
+  return <div className="notification-panel" role="dialog" aria-label="Notifications">
+    <div className="notification-panel-heading"><div><p className="eyebrow">System alerts</p><h2>Notifications</h2></div><button type="button" className="notification-close" aria-label="Close notifications" onClick={onClose}><X size={16} /></button></div>
+    {items.length ? <div className="notification-list">{items.map((item) => <div className={`notification-item ${item.tone}`} key={item.id}><AlertTriangle size={17} /><div><strong>{item.title}</strong><span>{item.detail}</span></div></div>)}</div> : <div className="notification-empty"><Check size={18} /><span>All systems are clear.</span></div>}
+  </div>;
 }
 
 type ScheduleItem = { id: string; day: string; dayCode: string; purok: string; time: string; state: "Active" | "Upcoming"; source: DistributionSchedule };
@@ -452,6 +480,7 @@ export default function Home() {
   const [scheduleState, setScheduleState] = useState<"loading" | "loaded" | "error">("loading");
   const commandLock = useRef(false);
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
   useEffect(() => { setValves(readSavedValveStates()); }, []);
 
   useEffect(() => {
@@ -558,6 +587,7 @@ export default function Home() {
 
   const title = useMemo(() => navItems.find((item) => item.id === active)?.label ?? "Overview", [active]);
   const readingIsFresh = Boolean(readings[0] && Date.now() - new Date(readings[0].recorded_at).getTime() < 45000);
+  const notifications = buildNotifications(readings, readingState, scheduleState, readingIsFresh);
   const scheduleItems = displaySchedules(schedules);
   const currentSchedule = scheduleItems.find((item) => item.state === "Active") ?? null;
   if (authState === "loading") return <AuthLoading />;
@@ -568,7 +598,7 @@ export default function Home() {
     <main className="app-shell"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><div className="grid-texture" />
       <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}><div className="brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><button className="close-menu" aria-label="Close navigation" onClick={() => setMobileMenu(false)}><X size={20} /></button><nav aria-label="Primary navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={active === id ? "active" : ""} onClick={() => { setActive(id); setMobileMenu(false); }}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="system-card"><div className="system-line"><span className="pulse-dot" /><strong>{readingState === "error" ? "Database unavailable" : readingIsFresh ? "ESP32 connected" : readings.length ? "Device data is stale" : "Waiting for device"}</strong></div><p>Physical valve feedback is not connected</p><div className="system-meta"><span><Database size={13} /> Sensor records</span></div></div><button type="button" className="profile" onClick={() => { signOut(); setSession(null); setAuthState("unauthenticated"); }}><div className="avatar">{initials}</div><div><strong>{displayName}</strong><span>Sign out</span></div><LogOut size={16} /></button></aside>
       <section className="main-panel">
-        <header className="topbar"><div className="heading-group"><button className="menu-button" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={22} /></button><div><p>{new Intl.DateTimeFormat("en-PH", { dateStyle: "full", timeZone: "Asia/Manila" }).format(new Date())}</p><h1>{title}</h1></div></div><div className="top-actions"><div className="connection">{readingState === "error" ? "Database unavailable" : readingState === "loading" ? "Connecting…" : readingIsFresh ? "ESP32 data · live" : readings.length ? "ESP32 data · stale" : "Waiting for ESP32"}</div><button className="icon-button notification-button" aria-label="Notifications"><Bell size={19} /></button></div></header>
+        <header className="topbar"><div className="heading-group"><button className="menu-button" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={22} /></button><div><p>{new Intl.DateTimeFormat("en-PH", { dateStyle: "full", timeZone: "Asia/Manila" }).format(new Date())}</p><h1>{title}</h1></div></div><div className="top-actions"><div className="connection">{readingState === "error" ? "Database unavailable" : readingState === "loading" ? "Connecting…" : readingIsFresh ? "ESP32 data · live" : readings.length ? "ESP32 data · stale" : "Waiting for ESP32"}</div><div className="notification-wrap"><button className="icon-button notification-button" aria-label={`Notifications${notifications.length ? `, ${notifications.length} alert${notifications.length === 1 ? "" : "s"}` : ""}`} aria-expanded={notificationsOpen} onClick={() => setNotificationsOpen((open) => !open)}><Bell size={19} />{notifications.length > 0 && <span className="notification-badge">{notifications.length > 9 ? "9+" : notifications.length}</span>}</button>{notificationsOpen && <NotificationsPanel items={notifications} onClose={() => setNotificationsOpen(false)} />}</div></div></header>
         <div className="content-area"><Tabs value={active} onValueChange={(value) => setActive(value as NavKey)}><TabsList className="mobile-tabs glass" variant="line">{navItems.map(({ id, label }) => <TabsTrigger value={id} key={id}>{label}</TabsTrigger>)}</TabsList><TabsContent value="overview"><Overview valves={valves} commanding={commanding} onToggle={requestValveChange} readings={readings} currentSchedule={currentSchedule} /></TabsContent><TabsContent value="control"><ControlView valves={valves} commanding={commanding} onToggle={requestValveChange} /></TabsContent><TabsContent value="schedule"><ScheduleView schedules={scheduleItems} loading={scheduleState === "loading"} error={scheduleState === "error"} /></TabsContent><TabsContent value="records"><RecordsView readings={readings} /></TabsContent></Tabs></div>
       </section>
       <AlertDialog open={pendingValve !== null} onOpenChange={(open) => { if (!open) setPendingValve(null); }}><AlertDialogContent className="glass dialog-panel"><AlertDialogHeader><AlertDialogTitle>{pendingValve?.next === "open" ? "Open" : "Close"} {valveLines.find((line) => line.slug === pendingValve?.slug)?.name}?</AlertDialogTitle><AlertDialogDescription>Request {pendingValve?.next} for {valveLines.find((line) => line.slug === pendingValve?.slug)?.area}. Check the assigned schedule and tank level first. This dashboard cannot verify physical valve movement.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Cancel</AlertDialogCancel><AlertDialogAction onClick={() => { if (pendingValve) void updateValve(pendingValve.slug, pendingValve.next).catch(() => undefined); }}>Confirm command</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>

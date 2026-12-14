@@ -109,13 +109,16 @@ export async function signIn(email: string, password: string): Promise<AuthSessi
 async function supabaseRequest(path: string, init: RequestInit = {}) {
   if (!supabaseUrl || !supabaseAnonKey) return null;
   const session = getStoredAuthSession();
+  const headers: Record<string, string> = {
+    apikey: supabaseAnonKey,
+    "Content-Type": "application/json",
+    Prefer: "return=representation",
+  };
+  if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
   const response = await fetch(`${supabaseUrl}${path}`, {
     ...init,
     headers: {
-      apikey: supabaseAnonKey,
-      Authorization: `Bearer ${session?.access_token ?? supabaseAnonKey}`,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
+      ...headers,
       ...init.headers,
     },
   });
@@ -177,7 +180,6 @@ async function scheduleWriteRequest(path: string, init: RequestInit = {}) {
     ...init,
     headers: {
       apikey: supabaseAnonKey,
-      Authorization: `Bearer ${supabaseAnonKey}`,
       "Content-Type": "application/json",
       Prefer: "return=representation",
       ...init.headers,
