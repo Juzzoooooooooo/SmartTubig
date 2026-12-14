@@ -62,8 +62,9 @@ constexpr float PH4502C_MID_VOLTAGE_MV = 2500.0f;
 constexpr float PH4502C_MV_PER_PH = 180.0f;
 // These values remain available for non-PH4502C probes.
 constexpr bool PH_CALIBRATED = false;
-// Demo-only fallback. Simulated values are labelled and never uploaded.
-constexpr bool DEMO_WATER_QUALITY = true;
+// Set true only for a console demo. Demo quality values are never uploaded;
+// the real water-level reading can still be stored while quality fields stay null.
+constexpr bool DEMO_WATER_QUALITY = false;
 constexpr float DEMO_PH = 7.1f;
 constexpr float DEMO_TDS_PPM = 220.0f;
 constexpr float DEMO_TURBIDITY_NTU = 1.5f;
@@ -275,6 +276,8 @@ void uploadReading(float level, float volume, float ph, float tds, float turbidi
     return;
   }
   http.addHeader("Content-Type", "application/json");
+  // Publishable keys are opaque API keys: send them as `apikey` only.
+  http.addHeader("apikey", Config::SUPABASE_ANON_KEY);
   http.addHeader("x-device-token", Config::DEVICE_INGEST_TOKEN);
   const int status = http.POST(reinterpret_cast<uint8_t *>(body), bodyLength);
   const String responseBody = http.getString();
@@ -828,13 +831,20 @@ void publishReading() {
   else Serial.print(F("UNKNOWN"));
   if (!Config::ENABLE_PUMP_OUTPUT) Serial.print(F(" (relay output disabled)"));
   Serial.println();
-  if (!waterQualityActive) {
-    Serial.println(F("Supabase upload: SKIPPED - water quality sensors are paused."));
-  } else if (Config::DEMO_WATER_QUALITY) {
-    Serial.println(F("Supabase upload: SKIPPED - water-quality values are simulated demo data."));
-  } else if (isfinite(levelPercent)) uploadReading(levelPercent, volumeLiters, ph, tds, turbidity,
-      phMv, tdsMv, turbidityMv);
-  else Serial.println(F("Supabase upload: SKIPPED - water level is invalid; no reading sent."));
+  if (isfinite(levelPercent)) {
+    if (!waterQualityActive) {
+      Serial.println(F("Supabase upload: sending water level; quality fields are null."));
+    } else if (Config::DEMO_WATER_QUALITY) {
+      Serial.println(F("Supabase upload: sending water level only; demo quality values are not uploaded."));
+    }
+    const float uploadPh = Config::DEMO_WATER_QUALITY ? NAN : ph;
+    const float uploadTds = Config::DEMO_WATER_QUALITY ? NAN : tds;
+    const float uploadTurbidity = Config::DEMO_WATER_QUALITY ? NAN : turbidity;
+    uploadReading(levelPercent, volumeLiters, uploadPh, uploadTds, uploadTurbidity,
+        phMv, tdsMv, turbidityMv);
+  } else {
+    Serial.println(F("Supabase upload: SKIPPED - water level is invalid; no reading sent."));
+  }
 }
 
 void setup() {
