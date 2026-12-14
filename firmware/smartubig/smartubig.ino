@@ -521,7 +521,11 @@ bool refreshScheduledValves() {
         status, transportError.c_str(), responseBody.substring(0, 180).c_str(),
         tlsErrorCode, tlsError);
     if (status == 401) {
-      Serial.println(F("Fix: copy the current Supabase publishable/anon key into secrets.h; send it as apikey only."));
+      if (responseBody.indexOf("42501") >= 0 || responseBody.indexOf("permission denied") >= 0) {
+        Serial.println(F("Fix: run supabase/fix_schedule_rls.sql in the Supabase SQL Editor to allow anon read-only schedule access."));
+      } else {
+        Serial.println(F("Fix: copy the current Supabase publishable/anon key into secrets.h; send it as apikey only."));
+      }
     }
     http.end();
     closeAllValves("schedule_fetch_failed");

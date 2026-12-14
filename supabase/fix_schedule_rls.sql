@@ -23,6 +23,23 @@ create policy "public delete distribution schedules"
 grant select, insert, update, delete
   on public.distribution_schedules
   to authenticated;
-revoke select, insert, update, delete
+
+-- The ESP32 reads schedules through PostgREST with the Supabase anon key.
+-- It only needs public read access to schedule rows and valve slugs; it must
+-- not be able to create, edit, or delete schedules or valve records.
+drop policy if exists "public read valve schedule labels" on public.valves;
+create policy "public read valve schedule labels"
+  on public.valves
+  for select to anon
+  using (true);
+
+drop policy if exists "public read distribution schedules" on public.distribution_schedules;
+create policy "public read distribution schedules"
   on public.distribution_schedules
+  for select to anon
+  using (true);
+
+grant select on public.valves, public.distribution_schedules to anon;
+revoke insert, update, delete
+  on public.valves, public.distribution_schedules
   from public, anon;

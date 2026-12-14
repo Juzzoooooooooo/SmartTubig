@@ -123,10 +123,11 @@ create policy "authenticated users update schedules" on public.distribution_sche
 drop policy if exists "public delete distribution schedules" on public.distribution_schedules;
 create policy "authenticated users delete schedules" on public.distribution_schedules for delete to authenticated using (true);
 drop policy if exists "public read valve schedule labels" on public.valves;
-revoke select on public.valves from public, anon;
+create policy "public read valve schedule labels" on public.valves for select to anon using (true);
 drop policy if exists "public read distribution schedules" on public.distribution_schedules;
-revoke select on public.distribution_schedules from public, anon;
+create policy "public read distribution schedules" on public.distribution_schedules for select to anon using (true);
 revoke insert, update, delete on public.distribution_schedules from public, anon;
+grant select on public.valves, public.distribution_schedules to anon;
 grant select on public.valves, public.distribution_schedules to authenticated;
 grant select on public.profiles to authenticated;
 grant insert, update, delete on public.distribution_schedules to authenticated;
