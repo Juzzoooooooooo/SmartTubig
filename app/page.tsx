@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
-  Activity, Bell, CalendarDays, Check, ChevronDown,
+  Activity, Bell, CalendarDays, Check,
   Clock3, Database, Droplets, FlaskConical, Gauge, History,
   LayoutDashboard, LockKeyhole, Menu, Radio, RefreshCw, Settings2, WandSparkles,
-  ShieldCheck, SlidersHorizontal, Waves, X,
+  ShieldCheck, SlidersHorizontal, Waves, X, LogOut,
 } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { toast, Toaster } from "sonner";
@@ -18,7 +18,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
   deleteDistributionSchedule, getDistributionSchedules, getSensorReadings, saveDistributionSchedule,
-  sendValveCommand, type DistributionSchedule, type ScheduleInput, type SensorReading,
+  getStoredAuthSession, sendValveCommand, signIn, signOut, type AuthSession, type DistributionSchedule, type ScheduleInput, type SensorReading,
 } from "@/lib/supabase";
 
 type ValveState = "open" | "closed";
@@ -194,6 +194,38 @@ const navItems: { id: NavKey; label: string; icon: typeof LayoutDashboard }[] = 
   { id: "schedule", label: "Schedule", icon: CalendarDays },
   { id: "records", label: "Records", icon: History },
 ];
+
+function LoginPage({ onLogin }: { onLogin: (session: AuthSession) => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      const session = await signIn(email, password);
+      onLogin(session);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not sign in. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return <main className="auth-shell"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><div className="grid-texture" />
+    <section className="auth-layout">
+      <div className="auth-intro"><div className="brand auth-brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><div className="auth-copy"><p className="eyebrow">Water operations console</p><h1>Keep every drop<br /><span>visible and ready.</span></h1><p>Monitor the reservoir, check water quality, and coordinate distribution from one secure dashboard.</p><div className="auth-highlights"><span><span className="status-dot" /> Live ESP32 readings</span><span><span className="status-dot" /> Protected operator controls</span></div></div></div>
+      <section className="glass auth-card"><div className="auth-card-heading"><p className="eyebrow">SmarTubig system</p><h2>Welcome back</h2><p>Sign in to continue to the operations dashboard.</p></div><form onSubmit={submit} className="auth-form"><label>Email address<input type="email" required autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label><label>Password<input type="password" required minLength={6} autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Enter your password" /></label>{error && <p className="auth-error" role="alert">{error}</p>}<button className="auth-submit" type="submit" disabled={submitting}>{submitting ? "Signing in…" : "Sign in"}</button></form><p className="auth-note">Access is managed by the SmarTubig administrator.</p></section>
+    </section>
+  </main>;
+}
+
+function AuthLoading() {
+  return <main className="auth-shell"><div className="ambient ambient-one" /><div className="grid-texture" /><div className="auth-loading glass"><div className="brand-mark"><Droplets size={24} /></div><strong>Loading SmarTubig…</strong></div></main>;
+}
 
 function TankGauge({ level, volume }: { level: number | null; volume: number | null }) {
   const safeLevel = level ?? 0;
@@ -408,6 +440,8 @@ function RecordsView({ readings }: { readings: SensorReading[] }) {
 }
 
 export default function Home() {
+  const [authState, setAuthState] = useState<"loading" | "authenticated" | "unauthenticated">("loading");
+  const [session, setSession] = useState<AuthSession | null>(null);
   const [active, setActive] = useState<NavKey>("overview");
   const [valves, setValves] = useState<ValveStates>(initialValveStates);
   const [pendingValve, setPendingValve] = useState<{ slug: ValveSlug; next: ValveState } | null>(null);
@@ -421,6 +455,21 @@ export default function Home() {
   useEffect(() => { setValves(readSavedValveStates()); }, []);
 
   useEffect(() => {
+    const stored = getStoredAuthSession();
+    if (stored) {
+      // The session is read from browser storage after hydration.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setSession(stored);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAuthState("authenticated");
+    } else {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setAuthState("unauthenticated");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authState !== "authenticated") return;
     let active = true;
     const refresh = async () => {
       try {
@@ -440,9 +489,10 @@ export default function Home() {
       window.clearInterval(interval);
       window.removeEventListener("smartubig-refresh", refresh);
     };
-  }, []);
+  }, [authState]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     let active = true;
     const refresh = async () => {
       try {
@@ -462,7 +512,7 @@ export default function Home() {
       window.clearInterval(interval);
       window.removeEventListener("smartubig-schedules-refresh", refresh);
     };
-  }, []);
+  }, [authState]);
 
   const updateValve = useCallback(async (slug: ValveSlug, next: ValveState) => {
     if (commandLock.current) throw new Error("Another valve command is in progress");
@@ -498,20 +548,25 @@ export default function Home() {
   }, [valves]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     const context = (document as Document & { modelContext?: { registerTool: (tool: object, options?: object) => void | Promise<void> } }).modelContext;
     if (!context?.registerTool) return;
     const lifecycle = new AbortController();
     try { void Promise.resolve(context.registerTool({ name: "set_distribution_valve", title: "Set distribution valve", description: "Request an open or closed state for one of the three distribution lines.", inputSchema: { type: "object", properties: { valve: { type: "string", enum: valveLines.map((line) => line.slug) }, state: { type: "string", enum: ["open", "closed"] } }, required: ["valve", "state"], additionalProperties: false }, annotations: { readOnlyHint: false, untrustedContentHint: false }, execute: async (input: unknown) => { const { valve, state } = input as { valve?: string; state?: string }; if (!valveLines.some((line) => line.slug === valve) || (state !== "open" && state !== "closed")) throw new Error("Choose a valid valve and state"); await updateValve(valve as ValveSlug, state); return { valve, requested_state: state }; } }, { signal: lifecycle.signal })).catch(() => undefined); } catch { /* Unsupported browser. */ }
     return () => lifecycle.abort();
-  }, [updateValve]);
+  }, [authState, updateValve]);
 
   const title = useMemo(() => navItems.find((item) => item.id === active)?.label ?? "Overview", [active]);
   const readingIsFresh = Boolean(readings[0] && Date.now() - new Date(readings[0].recorded_at).getTime() < 45000);
   const scheduleItems = displaySchedules(schedules);
   const currentSchedule = scheduleItems.find((item) => item.state === "Active") ?? null;
+  if (authState === "loading") return <AuthLoading />;
+  if (authState === "unauthenticated") return <LoginPage onLogin={(nextSession) => { setSession(nextSession); setAuthState("authenticated"); }} />;
+  const displayName = session?.user.user_metadata?.full_name || session?.user.email?.split("@")[0] || "Operator";
+  const initials = displayName.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase();
   return (
     <main className="app-shell"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><div className="grid-texture" />
-      <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}><div className="brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><button className="close-menu" aria-label="Close navigation" onClick={() => setMobileMenu(false)}><X size={20} /></button><nav aria-label="Primary navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={active === id ? "active" : ""} onClick={() => { setActive(id); setMobileMenu(false); }}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="system-card"><div className="system-line"><span className="pulse-dot" /><strong>{readingState === "error" ? "Database unavailable" : readingIsFresh ? "ESP32 connected" : readings.length ? "Device data is stale" : "Waiting for device"}</strong></div><p>Physical valve feedback is not connected</p><div className="system-meta"><span><Database size={13} /> Sensor records</span></div></div><div className="profile"><div className="avatar">LM</div><div><strong>Laurence Medenilla</strong><span>Administrator</span></div><ChevronDown size={16} /></div></aside>
+      <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}><div className="brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div><button className="close-menu" aria-label="Close navigation" onClick={() => setMobileMenu(false)}><X size={20} /></button><nav aria-label="Primary navigation">{navItems.map(({ id, label, icon: Icon }) => <button key={id} className={active === id ? "active" : ""} onClick={() => { setActive(id); setMobileMenu(false); }}><Icon size={19} /><span>{label}</span></button>)}</nav><div className="system-card"><div className="system-line"><span className="pulse-dot" /><strong>{readingState === "error" ? "Database unavailable" : readingIsFresh ? "ESP32 connected" : readings.length ? "Device data is stale" : "Waiting for device"}</strong></div><p>Physical valve feedback is not connected</p><div className="system-meta"><span><Database size={13} /> Sensor records</span></div></div><button type="button" className="profile" onClick={() => { signOut(); setSession(null); setAuthState("unauthenticated"); }}><div className="avatar">{initials}</div><div><strong>{displayName}</strong><span>Sign out</span></div><LogOut size={16} /></button></aside>
       <section className="main-panel">
         <header className="topbar"><div className="heading-group"><button className="menu-button" aria-label="Open navigation" onClick={() => setMobileMenu(true)}><Menu size={22} /></button><div><p>{new Intl.DateTimeFormat("en-PH", { dateStyle: "full", timeZone: "Asia/Manila" }).format(new Date())}</p><h1>{title}</h1></div></div><div className="top-actions"><div className="connection">{readingState === "error" ? "Database unavailable" : readingState === "loading" ? "Connecting…" : readingIsFresh ? "ESP32 data · live" : readings.length ? "ESP32 data · stale" : "Waiting for ESP32"}</div><button className="icon-button notification-button" aria-label="Notifications"><Bell size={19} /></button></div></header>
         <div className="content-area"><Tabs value={active} onValueChange={(value) => setActive(value as NavKey)}><TabsList className="mobile-tabs glass" variant="line">{navItems.map(({ id, label }) => <TabsTrigger value={id} key={id}>{label}</TabsTrigger>)}</TabsList><TabsContent value="overview"><Overview valves={valves} commanding={commanding} onToggle={requestValveChange} readings={readings} currentSchedule={currentSchedule} /></TabsContent><TabsContent value="control"><ControlView valves={valves} commanding={commanding} onToggle={requestValveChange} /></TabsContent><TabsContent value="schedule"><ScheduleView schedules={scheduleItems} loading={scheduleState === "loading"} error={scheduleState === "error"} /></TabsContent><TabsContent value="records"><RecordsView readings={readings} /></TabsContent></Tabs></div>

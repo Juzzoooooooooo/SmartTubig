@@ -105,10 +105,9 @@ drop policy if exists "authenticated users read tanks" on public.tanks;
 create policy "authenticated users read tanks" on public.tanks for select to authenticated using (true);
 drop policy if exists "authenticated users read readings" on public.sensor_readings;
 create policy "authenticated users read readings" on public.sensor_readings for select to authenticated using (true);
--- The dashboard currently has no sign-in flow, so sensor readings are public read-only.
 drop policy if exists "public read sensor readings" on public.sensor_readings;
-create policy "public read sensor readings" on public.sensor_readings for select to anon using (true);
-grant select on public.sensor_readings to anon;
+revoke select on public.sensor_readings from public, anon;
+grant select on public.sensor_readings to authenticated;
 drop policy if exists "authenticated users read valves" on public.valves;
 create policy "authenticated users read valves" on public.valves for select to authenticated using (true);
 drop policy if exists "authenticated users read schedules" on public.distribution_schedules;
@@ -117,21 +116,20 @@ drop policy if exists "admins insert schedules" on public.distribution_schedules
 drop policy if exists "admins update schedules" on public.distribution_schedules;
 drop policy if exists "admins delete schedules" on public.distribution_schedules;
 drop policy if exists "public insert distribution schedules" on public.distribution_schedules;
-create policy "public insert distribution schedules" on public.distribution_schedules for insert to anon, authenticated with check (true);
+drop policy if exists "authenticated users insert schedules" on public.distribution_schedules;
+create policy "authenticated users insert schedules" on public.distribution_schedules for insert to authenticated with check (true);
 drop policy if exists "public update distribution schedules" on public.distribution_schedules;
-create policy "public update distribution schedules" on public.distribution_schedules for update to anon, authenticated using (true) with check (true);
+create policy "authenticated users update schedules" on public.distribution_schedules for update to authenticated using (true) with check (true);
 drop policy if exists "public delete distribution schedules" on public.distribution_schedules;
-create policy "public delete distribution schedules" on public.distribution_schedules for delete to anon, authenticated using (true);
--- Public access supports schedule display, valve labels, and no-login schedule editing.
+create policy "authenticated users delete schedules" on public.distribution_schedules for delete to authenticated using (true);
 drop policy if exists "public read valve schedule labels" on public.valves;
-create policy "public read valve schedule labels" on public.valves for select to anon using (true);
+revoke select on public.valves from public, anon;
 drop policy if exists "public read distribution schedules" on public.distribution_schedules;
-create policy "public read distribution schedules" on public.distribution_schedules for select to anon using (is_active = true);
-grant select on public.valves, public.distribution_schedules to anon;
-grant select on public.valves to authenticated;
+revoke select on public.distribution_schedules from public, anon;
+revoke insert, update, delete on public.distribution_schedules from public, anon;
+grant select on public.valves, public.distribution_schedules to authenticated;
 grant select on public.profiles to authenticated;
-grant select on public.distribution_schedules to authenticated;
-grant insert, update, delete on public.distribution_schedules to anon, authenticated;
+grant insert, update, delete on public.distribution_schedules to authenticated;
 drop policy if exists "authenticated users read alerts" on public.alerts;
 create policy "authenticated users read alerts" on public.alerts for select to authenticated using (true);
 drop policy if exists "operators issue commands" on public.valve_commands;
@@ -139,11 +137,8 @@ create policy "operators issue commands" on public.valve_commands for insert to 
   exists (select 1 from public.profiles where id = auth.uid() and role in ('administrator','operator'))
 );
 drop policy if exists "public demo valve command requests" on public.valve_commands;
-create policy "public demo valve command requests" on public.valve_commands for insert to anon, authenticated with check (
-  status = 'pending' and source = 'dashboard' and requested_by is null and confirmed_at is null
-);
 revoke insert on public.valve_commands from public, anon;
-grant insert (valve_slug, requested_state, source) on public.valve_commands to anon, authenticated;
+grant insert (valve_slug, requested_state, source) on public.valve_commands to authenticated;
 drop policy if exists "users read own commands" on public.valve_commands;
 create policy "users read own commands" on public.valve_commands for select to authenticated using (requested_by = auth.uid());
 

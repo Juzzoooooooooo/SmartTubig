@@ -1,5 +1,19 @@
 type ValveState = "open" | "closed";
 
+export type AuthUser = {
+  id: string;
+  email?: string;
+  user_metadata?: { full_name?: string };
+};
+
+export type AuthSession = {
+  access_token: string;
+  refresh_token?: string;
+  expires_in?: number;
+  expires_at?: number;
+  user: AuthUser;
+};
+
 export type SensorReading = {
   id: number;
   water_level_percent: number;
@@ -34,14 +48,72 @@ export type ScheduleInput = {
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+const authStorageKey = "smartubig-auth-session-v1";
+
+export function getStoredAuthSession(): AuthSession | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = window.localStorage.getItem(authStorageKey);
+    if (!value) return null;
+    const session = JSON.parse(value) as AuthSession;
+    if (!session.access_token || !session.user?.id) return null;
+    if (session.expires_at && session.expires_at <= Math.floor(Date.now() / 1000) + 30) {
+      window.localStorage.removeItem(authStorageKey);
+      return null;
+    }
+    return session;
+  } catch {
+    return null;
+  }
+}
+
+function saveAuthSession(session: AuthSession) {
+  window.localStorage.setItem(authStorageKey, JSON.stringify(session));
+}
+
+export function signOut() {
+  if (typeof window !== "undefined") window.localStorage.removeItem(authStorageKey);
+}
+
+export async function signIn(email: string, password: string): Promise<AuthSession> {
+  if (!supabaseUrl || !supabaseAnonKey) throw new Error("Supabase is not configured.");
+  const response = await fetch(`${supabaseUrl}/auth/v1/token?grant_type=password`, {
+    method: "POST",
+    headers: {
+      apikey: supabaseAnonKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ email: email.trim(), password }),
+  });
+  const responseText = await response.text();
+  let payload: { access_token?: string; refresh_token?: string; expires_in?: number; expires_at?: number; user?: AuthUser; error_description?: string; msg?: string } = {};
+  try {
+    payload = JSON.parse(responseText) as typeof payload;
+  } catch {
+    // Keep the generic error below when Auth returns a non-JSON response.
+  }
+  if (!response.ok || !payload.access_token || !payload.user) {
+    throw new Error(payload.error_description ?? payload.msg ?? "Invalid email or password.");
+  }
+  const session: AuthSession = {
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token,
+    expires_in: payload.expires_in,
+    expires_at: payload.expires_at ?? (payload.expires_in ? Math.floor(Date.now() / 1000) + payload.expires_in : undefined),
+    user: payload.user,
+  };
+  saveAuthSession(session);
+  return session;
+}
 
 async function supabaseRequest(path: string, init: RequestInit = {}) {
   if (!supabaseUrl || !supabaseAnonKey) return null;
+  const session = getStoredAuthSession();
   const response = await fetch(`${supabaseUrl}${path}`, {
     ...init,
     headers: {
       apikey: supabaseAnonKey,
-      Authorization: `Bearer ${supabaseAnonKey}`,
+      Authorization: `Bearer ${session?.access_token ?? supabaseAnonKey}`,
       "Content-Type": "application/json",
       Prefer: "return=representation",
       ...init.headers,
@@ -162,7 +234,11 @@ export async function sendValveCommand(valveSlug: string, state: ValveState): Pr
   try {
     await supabaseRequest("/rest/v1/valve_commands", {
       method: "POST",
-      body: JSON.stringify({ valve_slug: valveSlug, requested_state: state, source: "dashboard" }),
+      body: JSON.stringify({
+        valve_slug: valveSlug,
+        requested_state: state,
+        source: "dashboard",
+      }),
       headers: { Prefer: "return=minimal" },
     });
     return { mode: "supabase" };
