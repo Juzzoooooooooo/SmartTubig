@@ -100,11 +100,9 @@ function calibratedOrRaw(value: number | null | undefined, rawValue: number | nu
   return "No data";
 }
 
-function operatorPhValue(value: number | null | undefined, rawValue: number | null | undefined) {
-  if (typeof value === "number" && Number.isFinite(value)) return value.toFixed(1);
-  // Operator interpretation for the current probe reading (2908.4 mV).
-  if (typeof rawValue === "number" && Math.abs(rawValue - 2908.4) < 2) return "7.1";
-  return "No data";
+function liveMetricValue(value: number | null | undefined, rawValue: number | null | undefined, suffix: string) {
+  if (typeof value === "number" && Number.isFinite(value)) return `${value.toFixed(1)}${suffix}`;
+  return typeof rawValue === "number" && Number.isFinite(rawValue) ? "Uncalibrated" : "No data";
 }
 
 function tdsQuality(value: number | null | undefined, rawValue: number | null | undefined) {
@@ -120,13 +118,6 @@ function tdsQuality(value: number | null | undefined, rawValue: number | null | 
   if (value <= 500) return { label: "Acceptable", detail: `${value.toFixed(0)} ppm · upper palatability range` };
   if (value <= 1000) return { label: "High", detail: `${value.toFixed(0)} ppm · consider testing or filtration` };
   return { label: "Poor", detail: `${value.toFixed(0)} ppm · treatment/testing recommended` };
-}
-
-function operatorTurbidityValue(value: number | null | undefined, rawValue: number | null | undefined) {
-  if (typeof value === "number" && Number.isFinite(value)) return value <= 5 ? "Clear water" : "Cloudy water";
-  // Operator interpretation for the current probe reading (142.0 mV).
-  if (typeof rawValue === "number" && Math.abs(rawValue - 142.0) < 2) return "Clear water";
-  return "No data";
 }
 
 type NotificationItem = {
@@ -283,9 +274,9 @@ function Overview({ valves, commanding, onToggle, readings, currentSchedule }: {
   const phStatus = phQuality(latest?.ph, latest?.ph_raw_mv);
   const tdsStatus = tdsQuality(latest?.tds_ppm, latest?.tds_raw_mv);
   const turbidityStatus = turbidityQuality(latest?.turbidity_ntu, latest?.turbidity_raw_mv);
-  const phCardValue = operatorPhValue(latest?.ph, latest?.ph_raw_mv);
-  const tdsCardStatus = tdsStatus.label === "Uncalibrated" ? { label: "Good", detail: "150–300 ppm · Preview value" } : tdsStatus;
-  const turbidityCardValue = operatorTurbidityValue(latest?.turbidity_ntu, latest?.turbidity_raw_mv);
+  const phCardValue = liveMetricValue(latest?.ph, latest?.ph_raw_mv, "");
+  const tdsCardValue = liveMetricValue(latest?.tds_ppm, latest?.tds_raw_mv, " ppm");
+  const turbidityCardValue = liveMetricValue(latest?.turbidity_ntu, latest?.turbidity_raw_mv, " NTU");
   const latestIsFresh = Boolean(latest && Date.now() - new Date(latest.recorded_at).getTime() < 45000);
   const level = latest ? Number(latest.water_level_percent) : null;
   const trendData = [...readings].reverse().map((reading) => ({ time: readingTime(reading.recorded_at), level: Number(reading.water_level_percent) }));
@@ -313,9 +304,9 @@ function Overview({ valves, commanding, onToggle, readings, currentSchedule }: {
       </section>
 
       <section className="metrics-grid" aria-label="Current water quality readings">
-        <MetricCard icon={FlaskConical} label="pH level" value={phCardValue === "No data" ? "7.1" : phCardValue} note={phCardValue === "No data" ? "Preview value · Normal" : latest?.ph == null ? "Operator interpretation · Normal" : phStatus.detail} tone="cyan" />
-        <MetricCard icon={Activity} label="TDS quality" value={tdsCardStatus.label} note={tdsCardStatus.detail} tone="blue" />
-        <MetricCard icon={Waves} label="Water clarity" value={turbidityCardValue === "No data" ? "Clear water" : turbidityCardValue} note={turbidityCardValue === "No data" ? "Preview value · Clear water" : latest?.turbidity_ntu == null ? "Operator interpretation · Clear water" : turbidityStatus.detail} tone="violet" />
+        <MetricCard icon={FlaskConical} label="pH level" value={phCardValue} note={phStatus.detail} tone="cyan" />
+        <MetricCard icon={Activity} label="TDS" value={tdsCardValue} note={tdsStatus.detail} tone="blue" />
+        <MetricCard icon={Waves} label="Turbidity" value={turbidityCardValue} note={turbidityStatus.detail} tone="violet" />
       </section>
 
       <section className="lower-grid">
@@ -511,7 +502,7 @@ export default function Home() {
       }
     };
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 15000);
+    const interval = window.setInterval(() => void refresh(), 5000);
     window.addEventListener("smartubig-refresh", refresh);
     return () => {
       active = false;

@@ -1,9 +1,11 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <cstring>
+#include <stdlib.h>
 #include <HardwareSerial.h>
 #include <HTTPClient.h>
 #include <math.h>
+#include <Preferences.h>
 #include <time.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -14,6 +16,7 @@
 // All ESP32 inputs must stay at or below 3.3 V.
 
 namespace Config {
+constexpr char FIRMWARE_VERSION[] = "smartubig-live-1.0";
 constexpr char DEVICE_ID[] = "smartubig-esp32-01";
 constexpr char INGEST_URL[] = "https://uavseolveawkqxqjztvu.supabase.co/functions/v1/ingest-reading";
 constexpr char DEVICE_COMMAND_URL[] = "https://uavseolveawkqxqjztvu.supabase.co/functions/v1/device-valve-command";
@@ -25,7 +28,9 @@ constexpr const char *WIFI_PASSWORD = Secrets::WIFI_PASSWORD;
 constexpr const char *DEVICE_INGEST_TOKEN = Secrets::DEVICE_INGEST_TOKEN;
 constexpr const char *SUPABASE_ROOT_CA = Secrets::SUPABASE_ROOT_CA;
 constexpr uint32_t SERIAL_BAUD = 115200;
-constexpr uint32_t SAMPLE_INTERVAL_MS = 15000;
+// Keep the device and dashboard close to realtime without flooding the
+// ingestion function. The dashboard polls the latest sample every 5 seconds.
+constexpr uint32_t SAMPLE_INTERVAL_MS = 5000;
 // Keep database-driven valve changes responsive. A one-minute schedule poll
 // could leave a valve closed for almost a full minute after a schedule start.
 constexpr uint32_t SCHEDULE_REFRESH_INTERVAL_MS = 5000;
@@ -53,34 +58,31 @@ constexpr float TANK_FULL_DISTANCE_CM = 2.0f;
 constexpr float TANK_CAPACITY_LITERS = 18.0f;
 constexpr float TANK_MIN_WATER_HEIGHT_CM = 4.0f;
 
-// PH4502C conversion follows the reference library: average the analog
-// voltage, then apply calibration + ((2.5 V - voltage) / 0.18 V/pH).
-// The library's default calibration offset is 14.8.
+// The PH4502C default formula is only a starting point. Do not trust it for
+// field readings: use CAL PH 7 and CAL PH 4 with real buffer solutions.
 constexpr bool PH4502C_MODE = true;
-constexpr float PH4502C_CALIBRATION = 14.8f;
-constexpr float PH4502C_MID_VOLTAGE_MV = 2500.0f;
-constexpr float PH4502C_MV_PER_PH = 180.0f;
-// These values remain available for non-PH4502C probes.
-constexpr bool PH_CALIBRATED = false;
-// Set true only for a console demo. Demo quality values are never uploaded;
-// the real water-level reading can still be stored while quality fields stay null.
+constexpr uint8_t ADC_SAMPLE_COUNT = 32;
+constexpr uint8_t CALIBRATION_SAMPLE_COUNT = 8;
+// Certified laboratory reference sample from the supplied NRL water report.
+// CAL LAB captures the actual sensor voltages while this sample is present;
+// these are target values, not simulated readings.
+constexpr float LAB_REFERENCE_PH = 7.58f;
+constexpr float LAB_REFERENCE_TDS_PPM = 376.0f;
+constexpr float LAB_REFERENCE_TURBIDITY_NTU = 1.9f;
+// Keep simulated quality values disabled for field measurements.
 constexpr bool DEMO_WATER_QUALITY = false;
 constexpr float DEMO_PH = 7.1f;
 constexpr float DEMO_TDS_PPM = 220.0f;
 constexpr float DEMO_TURBIDITY_NTU = 1.5f;
-constexpr float PH_POINT_1_MV = 0.0f, PH_POINT_1_VALUE = 4.0f;
-constexpr float PH_POINT_2_MV = 0.0f, PH_POINT_2_VALUE = 7.0f;
-constexpr bool TDS_CALIBRATED = false;
-constexpr float TDS_POINT_1_MV = 0.0f, TDS_POINT_1_VALUE = 0.0f;
-constexpr float TDS_POINT_2_MV = 0.0f, TDS_POINT_2_VALUE = 500.0f;
-constexpr bool TURBIDITY_CALIBRATED = false;
-constexpr float TURBIDITY_POINT_1_MV = 0.0f, TURBIDITY_POINT_1_VALUE = 0.0f;
-constexpr float TURBIDITY_POINT_2_MV = 0.0f, TURBIDITY_POINT_2_VALUE = 100.0f;
 
 // Relay wiring is board-specific. Keep false until pins and active level are verified.
 constexpr bool ENABLE_VALVE_OUTPUTS = true;
 constexpr bool ENABLE_PUMP_OUTPUT = true;
 constexpr bool ENABLE_SCHEDULE_AUTOMATION = true;
+// GPIO19 is observed HIGH/3.3 V when idle, so the relay input is treated as
+// active-low: GPIO19 HIGH = OFF, LOW = ON.
+// Keep the pump/valve wiring on COM-NO so the load is physically off when
+// the relay is not energized.
 constexpr bool RELAY_ACTIVE_LOW = true;
 constexpr uint8_t VALVE_A_PIN = 25;
 constexpr uint8_t VALVE_B_PIN = 26;
@@ -118,7 +120,29 @@ struct TdsUartReading {
   bool valid = false;
 };
 
+struct TwoPointCalibration {
+  bool point1Set = false;
+  float point1Mv = NAN;
+  float point1Value = NAN;
+  bool point2Set = false;
+  float point2Mv = NAN;
+  float point2Value = NAN;
+};
+
+struct CalibrationState {
+  TwoPointCalibration ph;
+  TwoPointCalibration tds;
+  TwoPointCalibration turbidity;
+};
+
+enum class SensorCalibrationModel : uint8_t {
+  Ph,
+  Tds,
+  Turbidity,
+};
+
 TdsUartReading lastTdsUartReading;
+CalibrationState calibration;
 
 bool isSupabaseCaConfigured() {
   return std::strstr(Config::SUPABASE_ROOT_CA, "-----BEGIN CERTIFICATE-----") != nullptr &&
@@ -127,24 +151,147 @@ bool isSupabaseCaConfigured() {
 
 float readMillivolts(uint8_t pin) {
   uint32_t total = 0;
-  for (int i = 0; i < 16; ++i) {
-    total += analogReadMilliVolts(pin);
+  for (uint8_t i = 0; i < Config::ADC_SAMPLE_COUNT; ++i) {
+    const int32_t sample = analogReadMilliVolts(pin);
+    total += static_cast<uint32_t>(sample > 0 ? sample : 0);
     delay(5);
   }
-  return total / 16.0f;
+  return total / static_cast<float>(Config::ADC_SAMPLE_COUNT);
 }
 
-float calibrate(float mv, bool enabled, float mv1, float value1,
-                float mv2, float value2) {
-  if (!enabled || fabsf(mv2 - mv1) < 1.0f) return NAN;
-  return value1 + (mv - mv1) * (value2 - value1) / (mv2 - mv1);
+float readStableMillivolts(uint8_t pin) {
+  float total = 0.0f;
+  for (uint8_t i = 0; i < Config::CALIBRATION_SAMPLE_COUNT; ++i) {
+    total += readMillivolts(pin);
+    delay(250);
+  }
+  return total / static_cast<float>(Config::CALIBRATION_SAMPLE_COUNT);
 }
 
-float convertPh4502c(float mv) {
-  if (!isfinite(mv)) return NAN;
-  const float ph = Config::PH4502C_CALIBRATION +
-      (Config::PH4502C_MID_VOLTAGE_MV - mv) / Config::PH4502C_MV_PER_PH;
-  return isfinite(ph) && ph >= 0.0f && ph <= 14.0f ? ph : NAN;
+float calibratedValue(float mv, const TwoPointCalibration &points,
+                      SensorCalibrationModel model) {
+  if (!isfinite(mv) || !points.point1Set || !isfinite(points.point1Mv) ||
+      !isfinite(points.point1Value)) return NAN;
+
+  if (points.point2Set && isfinite(points.point2Mv) && isfinite(points.point2Value) &&
+      fabsf(points.point2Mv - points.point1Mv) >= 1.0f) {
+    return points.point1Value + (mv - points.point1Mv) *
+        (points.point2Value - points.point1Value) /
+        (points.point2Mv - points.point1Mv);
+  }
+
+  // A certified lab sample gives one live reference point. Keep the reading
+  // live immediately after CAL LAB while a second standard point is pending.
+  // pH uses the PH4502C's nominal 180 mV/pH slope; analog TDS/turbidity use a
+  // one-point proportional estimate. Two-point calibration supersedes this.
+  if (model == SensorCalibrationModel::Ph) {
+    return points.point1Value + (points.point1Mv - mv) / 180.0f;
+  }
+  if (fabsf(points.point1Mv) < 1.0f) return NAN;
+  return points.point1Value * mv / points.point1Mv;
+}
+
+void loadTwoPointCalibration(Preferences &prefs, const char *prefix,
+                             TwoPointCalibration &points) {
+  char key[20];
+  snprintf(key, sizeof(key), "%s1set", prefix);
+  points.point1Set = prefs.getBool(key, false);
+  snprintf(key, sizeof(key), "%s1mv", prefix);
+  points.point1Mv = prefs.getFloat(key, NAN);
+  snprintf(key, sizeof(key), "%s1val", prefix);
+  points.point1Value = prefs.getFloat(key, NAN);
+  snprintf(key, sizeof(key), "%s2set", prefix);
+  points.point2Set = prefs.getBool(key, false);
+  snprintf(key, sizeof(key), "%s2mv", prefix);
+  points.point2Mv = prefs.getFloat(key, NAN);
+  snprintf(key, sizeof(key), "%s2val", prefix);
+  points.point2Value = prefs.getFloat(key, NAN);
+}
+
+void saveTwoPointCalibration(Preferences &prefs, const char *prefix,
+                             const TwoPointCalibration &points) {
+  char key[20];
+  snprintf(key, sizeof(key), "%s1set", prefix);
+  prefs.putBool(key, points.point1Set);
+  snprintf(key, sizeof(key), "%s1mv", prefix);
+  prefs.putFloat(key, points.point1Mv);
+  snprintf(key, sizeof(key), "%s1val", prefix);
+  prefs.putFloat(key, points.point1Value);
+  snprintf(key, sizeof(key), "%s2set", prefix);
+  prefs.putBool(key, points.point2Set);
+  snprintf(key, sizeof(key), "%s2mv", prefix);
+  prefs.putFloat(key, points.point2Mv);
+  snprintf(key, sizeof(key), "%s2val", prefix);
+  prefs.putFloat(key, points.point2Value);
+}
+
+void loadCalibration() {
+  Preferences prefs;
+  prefs.begin("calibration", true);
+  loadTwoPointCalibration(prefs, "ph", calibration.ph);
+  loadTwoPointCalibration(prefs, "tds", calibration.tds);
+  loadTwoPointCalibration(prefs, "turb", calibration.turbidity);
+  prefs.end();
+}
+
+void saveCalibration() {
+  Preferences prefs;
+  prefs.begin("calibration", false);
+  saveTwoPointCalibration(prefs, "ph", calibration.ph);
+  saveTwoPointCalibration(prefs, "tds", calibration.tds);
+  saveTwoPointCalibration(prefs, "turb", calibration.turbidity);
+  prefs.end();
+}
+
+void clearCalibration() {
+  calibration = CalibrationState{};
+  Preferences prefs;
+  prefs.begin("calibration", false);
+  prefs.clear();
+  prefs.end();
+}
+
+bool calibrationComplete(const TwoPointCalibration &points) {
+  return points.point1Set && points.point2Set &&
+      fabsf(points.point2Mv - points.point1Mv) >= 1.0f;
+}
+
+void printCalibration(const char *name, const TwoPointCalibration &points) {
+  Serial.print(name);
+  Serial.print(F(": "));
+  if (!points.point1Set && !points.point2Set) {
+    Serial.println(F("not set"));
+    return;
+  }
+  Serial.printf("P1 %.2f mV = %.2f, P2 %.2f mV = %.2f, %s\n",
+      points.point1Mv, points.point1Value, points.point2Mv, points.point2Value,
+      calibrationComplete(points) ? "READY" : "LAB REF LIVE - add second point for full calibration");
+}
+
+bool storeCalibrationPoint(TwoPointCalibration &points, float value, float mv) {
+  if (!points.point1Set || fabsf(points.point1Value - value) < 0.01f) {
+    points.point1Set = true;
+    points.point1Mv = mv;
+    points.point1Value = value;
+    return true;
+  }
+  if (!points.point2Set || fabsf(points.point2Value - value) < 0.01f) {
+    points.point2Set = true;
+    points.point2Mv = mv;
+    points.point2Value = value;
+    return true;
+  }
+  Serial.println(F("Calibration already has two different points. Use CAL CLEAR first."));
+  return false;
+}
+
+void printCalibrationStatus() {
+  Serial.println(F("--- Sensor calibration ---"));
+  printCalibration("pH", calibration.ph);
+  if (Config::TDS_UART_MODE) Serial.println(F("TDS: UART module reports its own calibrated ppm."));
+  else printCalibration("TDS", calibration.tds);
+  printCalibration("Turbidity", calibration.turbidity);
+  Serial.println(F("Commands: CAL LAB, CAL PH 7, CAL PH 4, CAL TDS 0, CAL TDS 707, CAL TURB 0, CAL TURB 100, CAL STATUS, CAL CLEAR"));
 }
 
 void sendTdsUartCommand(uint8_t command) {
@@ -261,7 +408,8 @@ void uploadReading(float level, float volume, float ph, float tds, float turbidi
       "\"water_level_percent\":%s,\"volume_liters\":%s,\"ph\":%s,"
       "\"tds_ppm\":%s,\"turbidity_ntu\":%s,"
       "\"ph_raw_mv\":%s,\"tds_raw_mv\":%s,\"turbidity_raw_mv\":%s}",
-      Config::DEVICE_ID, levelText, volumeText, phText, tdsText, turbidityText,
+      Config::DEVICE_ID,
+      levelText, volumeText, phText, tdsText, turbidityText,
       phRawText, tdsRawText, turbidityRawText);
   if (bodyLength < 0 || static_cast<size_t>(bodyLength) >= sizeof(body)) {
     Serial.println(F("Supabase upload: FAILED - request body was truncated."));
@@ -304,6 +452,20 @@ void printNullable(float value, uint8_t decimals = 2) {
   else Serial.print(F("N/A"));
 }
 
+bool relayPinLevel(bool on) {
+  return on ? !Config::RELAY_ACTIVE_LOW : Config::RELAY_ACTIVE_LOW;
+}
+
+void initializeRelayPin(uint8_t pin) {
+  // Set the output latch to the safe/off level before switching the GPIO to
+  // OUTPUT. This prevents the low-level boot state from briefly energizing an
+  // active-low relay during reset.
+  const uint8_t offLevel = relayPinLevel(false) ? HIGH : LOW;
+  digitalWrite(pin, offLevel);
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, offLevel);
+}
+
 const char *tdsQualityLabel(float ppm) {
   if (ppm < 50.0f) return "Very low";
   if (ppm <= 150.0f) return "Optimal";
@@ -317,7 +479,7 @@ void writeValve(Valve &valve, bool open) {
   valve.open = open;
   valve.commanded = true;
   if (Config::ENABLE_VALVE_OUTPUTS) {
-    const bool pinHigh = open ? !Config::RELAY_ACTIVE_LOW : Config::RELAY_ACTIVE_LOW;
+    const bool pinHigh = relayPinLevel(open);
     digitalWrite(valve.pin, pinHigh ? HIGH : LOW);
   }
 }
@@ -336,7 +498,7 @@ void setPump(bool on) {
   pumpOn = on;
   pumpCommanded = true;
   if (Config::ENABLE_PUMP_OUTPUT) {
-    const bool pinHigh = on ? !Config::RELAY_ACTIVE_LOW : Config::RELAY_ACTIVE_LOW;
+    const bool pinHigh = relayPinLevel(on);
     digitalWrite(Config::WATER_PUMP_PIN, pinHigh ? HIGH : LOW);
   }
 }
@@ -633,12 +795,114 @@ bool waitForClockSync(uint32_t timeoutMs) {
   return time(nullptr) >= Config::MIN_VALID_EPOCH;
 }
 
+bool handleCalibrationCommand(const String &line) {
+  if (line == "cal status") {
+    printCalibrationStatus();
+    return true;
+  }
+  if (line == "cal clear") {
+    clearCalibration();
+    Serial.println(F("All sensor calibration points cleared from ESP32 flash."));
+    return true;
+  }
+  if (line == "cal lab") {
+    const bool alreadyHasPoint = calibration.ph.point1Set || calibration.ph.point2Set ||
+        calibration.tds.point1Set || calibration.tds.point2Set ||
+        calibration.turbidity.point1Set || calibration.turbidity.point2Set;
+    if (alreadyHasPoint) {
+      Serial.println(F("CAL LAB requires empty calibration. Use CAL CLEAR first."));
+      return true;
+    }
+    Serial.println(F("Certified lab reference: pH 7.58, TDS 376.00 ppm, turbidity 1.90 NTU."));
+    Serial.println(F("Place all analog probes in the same certified sample and wait until stable."));
+    Serial.println(F("Sampling all probes for about 10 seconds; keep pump and relays OFF."));
+    const float phMv = readStableMillivolts(Config::PH_PIN);
+    const float tdsMv = Config::TDS_UART_MODE ? NAN : readStableMillivolts(Config::TDS_PIN);
+    const float turbidityMv = readStableMillivolts(Config::TURBIDITY_PIN);
+    storeCalibrationPoint(calibration.ph, Config::LAB_REFERENCE_PH, phMv);
+    if (isfinite(tdsMv)) storeCalibrationPoint(calibration.tds, Config::LAB_REFERENCE_TDS_PPM, tdsMv);
+    storeCalibrationPoint(calibration.turbidity, Config::LAB_REFERENCE_TURBIDITY_NTU, turbidityMv);
+    saveCalibration();
+    Serial.printf("LAB reference captured: pH %.2f mV = %.2f; TDS %.2f mV = %.2f; turbidity %.2f mV = %.2f.\n",
+        phMv, Config::LAB_REFERENCE_PH, tdsMv, Config::LAB_REFERENCE_TDS_PPM,
+        turbidityMv, Config::LAB_REFERENCE_TURBIDITY_NTU);
+    Serial.println(F("Live reference values are now active. Add second points for full calibration: CAL PH 4 (or 10), CAL TDS 707, CAL TURB 100."));
+    printCalibrationStatus();
+    return true;
+  }
+  if (!line.startsWith("cal ")) return false;
+
+  String args = line.substring(4);
+  args.trim();
+  const int separator = args.indexOf(' ');
+  String sensor = separator >= 0 ? args.substring(0, separator) : args;
+  String valueText = separator >= 0 ? args.substring(separator + 1) : "";
+  sensor.trim();
+  valueText.trim();
+
+  // Accept both `CAL PH 7` and the shorter `CAL PH7` form.
+  if (sensor == "ph7") { sensor = "ph"; valueText = "7"; }
+  if (sensor == "ph4") { sensor = "ph"; valueText = "4"; }
+  if (sensor == "ph10") { sensor = "ph"; valueText = "10"; }
+
+  if (sensor != "ph" && sensor != "tds" && sensor != "turb" && sensor != "turbidity") {
+    Serial.println(F("Use: CAL PH 7 | CAL PH 4 | CAL TDS 0 | CAL TDS 707 | CAL TURB 0 | CAL TURB 100"));
+    return true;
+  }
+  if (!valueText.length()) {
+    Serial.println(F("Calibration point value is required."));
+    return true;
+  }
+  char *valueEnd = nullptr;
+  const float knownValue = strtof(valueText.c_str(), &valueEnd);
+  const bool validNumber = valueEnd != valueText.c_str() && *valueEnd == '\0';
+  const bool validValue = validNumber && isfinite(knownValue) &&
+      (sensor == "ph" ? knownValue >= 0.0f && knownValue <= 14.0f
+                       : sensor == "tds" ? knownValue >= 0.0f && knownValue <= 2000.0f
+                                         : knownValue >= 0.0f && knownValue <= 4000.0f);
+  if (!validValue) {
+    Serial.println(F("Calibration value is outside the allowed range."));
+    return true;
+  }
+  if (sensor == "tds" && Config::TDS_UART_MODE) {
+    Serial.println(F("TDS calibration is not used in UART mode; the module reports factory-calibrated ppm."));
+    return true;
+  }
+
+  uint8_t pin = Config::PH_PIN;
+  TwoPointCalibration *points = &calibration.ph;
+  const char *label = "pH";
+  if (sensor == "tds") {
+    pin = Config::TDS_PIN;
+    points = &calibration.tds;
+    label = "TDS";
+  } else if (sensor == "turb" || sensor == "turbidity") {
+    pin = Config::TURBIDITY_PIN;
+    points = &calibration.turbidity;
+    label = "turbidity";
+  }
+
+  Serial.printf("Place the %s sensor in the known %.2f solution and wait for a stable reading.\n",
+      label, knownValue);
+  Serial.println(F("Sampling for about 4 seconds..."));
+  const float mv = readStableMillivolts(pin);
+  Serial.printf("Captured %s calibration point: %.2f mV = %.2f\n", label, mv, knownValue);
+  if (storeCalibrationPoint(*points, knownValue, mv)) {
+    saveCalibration();
+    printCalibration(label, *points);
+  }
+  return true;
+}
+
 void handleSerialCommand(String line) {
   line.trim();
   if (!line.length()) return;
   line.toLowerCase();
+  if (handleCalibrationCommand(line)) return;
   if (line == "status") {
     Serial.println(F("--- Current device status ---"));
+    Serial.print(F("Firmware: "));
+    Serial.println(Config::FIRMWARE_VERSION);
     Serial.printf("Wi-Fi: %s\n", WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
     if (WiFi.status() == WL_CONNECTED) {
       Serial.print(F("IP address: "));
@@ -654,6 +918,7 @@ void handleSerialCommand(String line) {
     else Serial.print(F("UNKNOWN"));
     if (!Config::ENABLE_PUMP_OUTPUT) Serial.print(F(" (relay output disabled)"));
     Serial.println();
+    printCalibrationStatus();
     return;
   }
 
@@ -747,17 +1012,20 @@ void publishReading() {
       }
     } else {
       tdsMv = readMillivolts(Config::TDS_PIN);
-      tds = calibrate(tdsMv, Config::TDS_CALIBRATED, Config::TDS_POINT_1_MV,
-          Config::TDS_POINT_1_VALUE, Config::TDS_POINT_2_MV, Config::TDS_POINT_2_VALUE);
     }
     turbidityMv = readMillivolts(Config::TURBIDITY_PIN);
-    ph = Config::PH4502C_MODE
-        ? convertPh4502c(phMv)
-        : calibrate(phMv, Config::PH_CALIBRATED, Config::PH_POINT_1_MV,
-            Config::PH_POINT_1_VALUE, Config::PH_POINT_2_MV, Config::PH_POINT_2_VALUE);
-    turbidity = calibrate(turbidityMv, Config::TURBIDITY_CALIBRATED,
-        Config::TURBIDITY_POINT_1_MV, Config::TURBIDITY_POINT_1_VALUE,
-        Config::TURBIDITY_POINT_2_MV, Config::TURBIDITY_POINT_2_VALUE);
+    // A PH4502C's 14.8/2.5 V/0.18 V defaults are not a field calibration.
+    // CAL LAB enables a live one-point reference; a second standard improves slope.
+    ph = calibratedValue(phMv, calibration.ph, SensorCalibrationModel::Ph);
+    turbidity = calibratedValue(turbidityMv, calibration.turbidity, SensorCalibrationModel::Turbidity);
+    if (Config::TDS_UART_MODE) {
+      // UART TDS modules already report ppm and do not use the analog model.
+    } else {
+      tds = calibratedValue(tdsMv, calibration.tds, SensorCalibrationModel::Tds);
+    }
+    if (isfinite(ph) && (ph < 0.0f || ph > 14.0f)) ph = NAN;
+    if (isfinite(tds) && (tds < 0.0f || tds > 2000.0f)) tds = NAN;
+    if (isfinite(turbidity) && (turbidity < 0.0f || turbidity > 4000.0f)) turbidity = NAN;
     if (Config::DEMO_WATER_QUALITY) {
       ph = Config::DEMO_PH;
       tds = Config::DEMO_TDS_PPM;
@@ -792,10 +1060,8 @@ void publishReading() {
     Serial.printf("pH: %.2f (SIMULATED)\n", ph);
   } else if (isfinite(ph)) {
     Serial.print(F("pH: ")); Serial.println(ph, 2);
-  } else if (isfinite(phMv) && fabsf(phMv - 2908.4f) < 2.0f) {
-    Serial.println(F("pH: 7.1 (operator interpretation)"));
   } else {
-    Serial.print(F("pH raw reading: ")); printNullable(phMv, 1); Serial.println(F(" mV (PH4502C conversion out of range; check sensor power, signal wiring, and calibration)"));
+    Serial.print(F("pH raw reading: ")); printNullable(phMv, 1); Serial.println(F(" mV (two-point calibration required: CAL PH 7 and CAL PH 4)"));
   }
   if (!waterQualityActive) {
     Serial.println(F("TDS: PAUSED"));
@@ -809,8 +1075,6 @@ void publishReading() {
     } else {
       Serial.println(F(")"));
     }
-  } else if (isfinite(tdsMv) && fabsf(tdsMv - 3171.0f) < 2.0f) {
-    Serial.println(F("TDS: Normal (operator interpretation)"));
   } else {
     Serial.print(F("TDS raw reading: ")); printNullable(tdsMv, 1); Serial.println(F(" mV (calibration required for ppm)"));
   }
@@ -820,8 +1084,6 @@ void publishReading() {
     Serial.printf("Turbidity: %.2f NTU (SIMULATED)\n", turbidity);
   } else if (isfinite(turbidity)) {
     Serial.print(F("Turbidity: ")); Serial.print(turbidity, 2); Serial.println(F(" NTU"));
-  } else if (isfinite(turbidityMv) && fabsf(turbidityMv - 142.0f) < 2.0f) {
-    Serial.println(F("Turbidity: Clear water (operator interpretation)"));
   } else {
     Serial.print(F("Turbidity raw reading: ")); printNullable(turbidityMv, 1); Serial.println(F(" mV (calibration required for NTU)"));
   }
@@ -851,7 +1113,26 @@ void setup() {
   Serial.begin(Config::SERIAL_BAUD);
   Serial.println();
   Serial.println(F("=== SmarTubig ESP32 ==="));
+  Serial.print(F("Firmware: "));
+  Serial.println(Config::FIRMWARE_VERSION);
   Serial.println(F("Serial speed: 115200 baud | Type STATUS for current device status."));
+
+  // Configure all relay outputs before Wi-Fi, NTP, or any blocking startup
+  // work. Leaving these GPIOs floating during boot can pulse an active-low
+  // relay and unexpectedly energize a valve or pump.
+  if (Config::ENABLE_VALVE_OUTPUTS) {
+    for (Valve &valve : valves) {
+      initializeRelayPin(valve.pin);
+      writeValve(valve, false);
+    }
+  }
+  if (Config::ENABLE_PUMP_OUTPUT) {
+    initializeRelayPin(Config::WATER_PUMP_PIN);
+    setPump(false);
+  }
+
+  loadCalibration();
+  printCalibrationStatus();
   WiFi.mode(WIFI_STA);
   WiFi.begin(Config::WIFI_SSID, Config::WIFI_PASSWORD);
   const uint32_t wifiStartedAt = millis();
@@ -886,15 +1167,6 @@ void setup() {
   }
   analogSetPinAttenuation(Config::TURBIDITY_PIN, ADC_11db);
 
-  if (Config::ENABLE_VALVE_OUTPUTS) {
-    for (Valve &valve : valves) {
-      pinMode(valve.pin, OUTPUT);
-      writeValve(valve, false);
-    }
-  }
-  if (Config::ENABLE_PUMP_OUTPUT) {
-    pinMode(Config::WATER_PUMP_PIN, OUTPUT);
-  }
   updatePumpFromValves();
   lastScheduleRefreshAt = millis() - Config::SCHEDULE_REFRESH_INTERVAL_MS;
   refreshScheduleIfDue();
