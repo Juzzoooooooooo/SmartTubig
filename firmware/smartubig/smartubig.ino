@@ -79,11 +79,12 @@ constexpr float DEMO_TURBIDITY_NTU = 1.5f;
 constexpr bool ENABLE_VALVE_OUTPUTS = true;
 constexpr bool ENABLE_PUMP_OUTPUT = true;
 constexpr bool ENABLE_SCHEDULE_AUTOMATION = true;
-// GPIO19 is observed HIGH/3.3 V when idle, so the relay input is treated as
-// active-low: GPIO19 HIGH = OFF, LOW = ON.
+// The valve relay inputs are active-low. The pump relay on GPIO19 is wired
+// with the opposite polarity: GPIO19 HIGH = pump ON, LOW = pump OFF.
 // Keep the pump/valve wiring on COM-NO so the load is physically off when
 // the relay is not energized.
 constexpr bool RELAY_ACTIVE_LOW = true;
+constexpr bool PUMP_RELAY_ACTIVE_LOW = false;
 constexpr uint8_t VALVE_A_PIN = 25;
 constexpr uint8_t VALVE_B_PIN = 26;
 constexpr uint8_t VALVE_C_PIN = 27;
@@ -452,15 +453,15 @@ void printNullable(float value, uint8_t decimals = 2) {
   else Serial.print(F("N/A"));
 }
 
-bool relayPinLevel(bool on) {
-  return on ? !Config::RELAY_ACTIVE_LOW : Config::RELAY_ACTIVE_LOW;
+bool relayPinLevel(bool on, bool activeLow) {
+  return on ? !activeLow : activeLow;
 }
 
-void initializeRelayPin(uint8_t pin) {
+void initializeRelayPin(uint8_t pin, bool activeLow) {
   // Set the output latch to the safe/off level before switching the GPIO to
   // OUTPUT. This prevents the low-level boot state from briefly energizing an
   // active-low relay during reset.
-  const uint8_t offLevel = relayPinLevel(false) ? HIGH : LOW;
+  const uint8_t offLevel = relayPinLevel(false, activeLow) ? HIGH : LOW;
   digitalWrite(pin, offLevel);
   pinMode(pin, OUTPUT);
   digitalWrite(pin, offLevel);
@@ -479,7 +480,7 @@ void writeValve(Valve &valve, bool open) {
   valve.open = open;
   valve.commanded = true;
   if (Config::ENABLE_VALVE_OUTPUTS) {
-    const bool pinHigh = relayPinLevel(open);
+    const bool pinHigh = relayPinLevel(open, Config::RELAY_ACTIVE_LOW);
     digitalWrite(valve.pin, pinHigh ? HIGH : LOW);
   }
 }
@@ -498,7 +499,7 @@ void setPump(bool on) {
   pumpOn = on;
   pumpCommanded = true;
   if (Config::ENABLE_PUMP_OUTPUT) {
-    const bool pinHigh = relayPinLevel(on);
+    const bool pinHigh = relayPinLevel(on, Config::PUMP_RELAY_ACTIVE_LOW);
     digitalWrite(Config::WATER_PUMP_PIN, pinHigh ? HIGH : LOW);
   }
 }
@@ -1122,14 +1123,12 @@ void setup() {
   // relay and unexpectedly energize a valve or pump.
   if (Config::ENABLE_VALVE_OUTPUTS) {
     for (Valve &valve : valves) {
-      initializeRelayPin(valve.pin);
+      initializeRelayPin(valve.pin, Config::RELAY_ACTIVE_LOW);
       writeValve(valve, false);
     }
   }
   if (Config::ENABLE_PUMP_OUTPUT) {
-    initializeRelayPin(Config::WATER_PUMP_PIN);
-    // GPIO19 must boot HIGH so the active-low pump relay stays OFF.
-    digitalWrite(Config::WATER_PUMP_PIN, HIGH);
+    initializeRelayPin(Config::WATER_PUMP_PIN, Config::PUMP_RELAY_ACTIVE_LOW);
     setPump(false);
   }
 
