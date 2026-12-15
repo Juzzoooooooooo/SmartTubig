@@ -176,12 +176,14 @@ export async function getDistributionSchedules(): Promise<DistributionSchedule[]
 
 async function scheduleWriteRequest(path: string, init: RequestInit = {}) {
   if (!supabaseUrl || !supabaseAnonKey) throw new Error("Supabase is not configured");
+  const session = getStoredAuthSession();
   const response = await fetch(`${supabaseUrl}${path}`, {
     ...init,
     headers: {
       apikey: supabaseAnonKey,
       "Content-Type": "application/json",
       Prefer: "return=representation",
+      ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
       ...init.headers,
     },
     cache: "no-store",

@@ -1128,6 +1128,8 @@ void setup() {
   }
   if (Config::ENABLE_PUMP_OUTPUT) {
     initializeRelayPin(Config::WATER_PUMP_PIN);
+    // GPIO19 must boot HIGH so the active-low pump relay stays OFF.
+    digitalWrite(Config::WATER_PUMP_PIN, HIGH);
     setPump(false);
   }
 
