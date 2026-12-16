@@ -41,8 +41,8 @@ npm start
 3. Create `.env.local` and add your project URL and publishable/anonymous key:
 
 ```env
-NEXT_PUBLIC_SUPABASE_URL=https://uavseolveawkqxqjztvu.supabase.co
-NEXT_PUBLIC_SUPABASE_ANON_KEY=sb_publishable_tuCAn0HO5p6q5O0b1rCtCw_jUCvpwCy
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
 ```
 
 The dashboard reads the latest 200 rows from `sensor_readings` every 15 seconds and active weekly rows from `distribution_schedules` every minute. Schedule status uses Asia/Manila time; `day_of_week` follows PostgreSQL numbering (Sunday is 0, Saturday is 6). Both screens show an empty or database error state when records are unavailable; they do not substitute sample readings. Sensor records, schedule rows, and valve labels are publicly readable. Schedule changes are enabled without sign-in. For the prototype, guests can submit limited pending valve requests without signing in; requests are not sent to physical hardware.
