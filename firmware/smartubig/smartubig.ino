@@ -28,9 +28,10 @@ constexpr const char *WIFI_PASSWORD = Secrets::WIFI_PASSWORD;
 constexpr const char *DEVICE_INGEST_TOKEN = Secrets::DEVICE_INGEST_TOKEN;
 constexpr const char *SUPABASE_ROOT_CA = Secrets::SUPABASE_ROOT_CA;
 constexpr uint32_t SERIAL_BAUD = 115200;
-// Keep the device and dashboard close to realtime without flooding the
-// ingestion function. The dashboard polls the latest sample every 5 seconds.
-constexpr uint32_t SAMPLE_INTERVAL_MS = 5000;
+// Keep the device and dashboard responsive. The dashboard polls at the same
+// cadence, so the worst-case device-to-dashboard delay is roughly two seconds
+// plus network/request time.
+constexpr uint32_t SAMPLE_INTERVAL_MS = 2000;
 // Keep database-driven valve changes responsive. A one-minute schedule poll
 // could leave a valve closed for almost a full minute after a schedule start.
 constexpr uint32_t SCHEDULE_REFRESH_INTERVAL_MS = 5000;

@@ -502,7 +502,9 @@ export default function Home() {
       }
     };
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 5000);
+    // Match the ESP32's two-second upload cadence so new samples appear
+    // promptly without waiting for the next five-second poll.
+    const interval = window.setInterval(() => void refresh(), 2000);
     window.addEventListener("smartubig-refresh", refresh);
     return () => {
       active = false;
