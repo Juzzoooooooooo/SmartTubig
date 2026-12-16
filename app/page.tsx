@@ -236,7 +236,7 @@ function LoginPage({ onLogin }: { onLogin: (session: AuthSession) => void }) {
 
   return <main className="auth-shell"><div className="ambient ambient-one" /><div className="ambient ambient-two" /><div className="grid-texture" />
     <section className="auth-layout">
-      <div className="auth-intro"><div className="brand auth-brand"><div className="brand-mark"><Droplets size={24} /></div><div><strong>SmarTubig</strong><span>Barangay Hinanggayon</span></div></div></div>
+      <div className="auth-intro"><img className="auth-logo" src="/ico/smartubig-logo-transparent.png" alt="SmarTubig — Barangay Hinanggayon" /></div>
       <section className="glass auth-card"><div className="auth-card-heading"><p className="eyebrow">SmarTubig system</p><h2>Welcome back</h2><p>Sign in to continue to the operations dashboard.</p></div><form onSubmit={submit} className="auth-form"><label>Email address<input type="email" required autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" /></label><label>Password<input type="password" required minLength={6} autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Enter your password" /></label>{error && <p className="auth-error" role="alert">{error}</p>}<button className="auth-submit" type="submit" disabled={submitting}>{submitting ? "Signing in…" : "Sign in"}</button></form><p className="auth-note">Access is managed by the SmarTubig administrator.</p></section>
     </section>
   </main>;
